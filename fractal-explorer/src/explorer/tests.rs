@@ -1,0 +1,404 @@
+use super::*;
+use loadngo_host_core::HostKeyEvent;
+use loadngo_renderer::software::{RgbaCanvas, RgbaImage};
+use loadngo_renderer::{Renderer, RendererConfig};
+use ui_core::Modifiers;
+
+const SIZE: (f32, f32) = (900.0, 640.0);
+const PAUSED: Budget = Budget {
+    tiles: 0,
+    fine: false,
+};
+
+/// The explorer with a host that computes at once and keeps the pictures.
+struct Bench {
+    explorer: Explorer,
+    pictures: HashMap<String, DecodedImage>,
+    input: InputSnapshot,
+}
+
+impl Bench {
+    fn new() -> Self {
+        let mut bench = Self {
+            explorer: Explorer::new(SIZE),
+            pictures: HashMap::new(),
+            input: InputSnapshot {
+                mouse_x: -1.0,
+                mouse_y: -1.0,
+                ..InputSnapshot::default()
+            },
+        };
+        bench.frame();
+        bench
+    }
+
+    /// One frame with `input`, then the next one's input is quiet.
+    fn frame(&mut self) {
+        self.explorer.frame(&self.input, SIZE);
+        self.input = InputSnapshot {
+            mouse_x: self.input.mouse_x,
+            mouse_y: self.input.mouse_y,
+            mouse_down: self.input.mouse_down,
+            ..InputSnapshot::default()
+        };
+    }
+
+    fn finish(&mut self, done: Done) {
+        self.explorer.apply(done);
+        for (key, image) in self.explorer.take_uploads() {
+            image.validate_rgba8().unwrap();
+            self.pictures.insert(key, image);
+        }
+    }
+
+    fn settle(&mut self) {
+        loop {
+            let jobs = self.explorer.take_jobs(Budget::FULL);
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs {
+                self.finish(job.perform());
+            }
+            self.frame();
+        }
+        assert!(self.explorer.settled(Budget::FULL));
+    }
+
+    fn point_at(&mut self, x: f32, y: f32) {
+        (self.input.mouse_x, self.input.mouse_y) = (x, y);
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        self.point_at(x, y);
+        self.input.mouse_pressed = true;
+        self.input.mouse_down = true;
+        self.frame();
+        self.input.mouse_released = true;
+        self.input.mouse_down = false;
+        self.frame();
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.input.typed_text = text.to_string();
+        self.frame();
+    }
+
+    fn screen(&self) -> Vec<u8> {
+        let mut scene = Vec::new();
+        self.explorer.paint(false, &mut scene);
+        let (width, height) = (SIZE.0 as usize, SIZE.1 as usize);
+        let mut pixels = vec![0u8; width * height * 4];
+        let mut canvas = RgbaCanvas::new(&mut pixels, width, height);
+        for command in Renderer::new(RendererConfig::default()).encode_paint_ops(&scene) {
+            canvas.draw_command(
+                &command,
+                |key| self.pictures.get(key).map(RgbaImage::from),
+                |_, _| {},
+            );
+        }
+        pixels
+    }
+}
+
+fn is_inside(screen: &[u8], x: f32, y: f32) -> bool {
+    let at = (y as usize * SIZE.0 as usize + x as usize) * 4;
+    screen[at..at + 3] == crate::palette::INSIDE
+}
+
+#[test]
+fn a_settled_window_shows_the_set_where_the_set_is() {
+    let mut bench = Bench::new();
+    bench.settle();
+    let screen = bench.screen();
+    let mut compared = 0;
+    for y in (4..590).step_by(7) {
+        for x in (4..896).step_by(7) {
+            let at = Point {
+                x: x as f32,
+                y: y as f32,
+            };
+            if bench.explorer.over_inset(at) {
+                continue;
+            }
+            // Only where the answer is the same all around the pixel.
+            let around = [-3.0, 0.0, 4.0].map(|off| {
+                [-3.0, 0.0, 4.0].map(|down| {
+                    let (re, im) = bench.explorer.point_under(Point {
+                        x: at.x + off,
+                        y: at.y + down,
+                    });
+                    let mut counts = Vec::new();
+                    crate::fractal::escapes(Fractal::Mandelbrot, [(re, im)], 384, &mut counts);
+                    counts[0].is_none()
+                })
+            });
+            let inside = around[1][1];
+            if around.iter().flatten().all(|other| *other == inside) {
+                assert_eq!(is_inside(&screen, at.x, at.y), inside, "{at:?}");
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 5_000, "{compared}");
+}
+
+#[test]
+fn no_more_is_in_flight_than_the_budget_and_coarse_comes_before_fine() {
+    let mut bench = Bench::new();
+    let first = bench.explorer.take_jobs(Budget::FULL);
+    assert!(
+        matches!(first[0].piece, Piece::Preview { .. }),
+        "the preview leads"
+    );
+    assert!(first
+        .iter()
+        .all(|job| !matches!(job.piece, Piece::Tile { .. })));
+    for job in first {
+        bench.finish(job.perform());
+    }
+    let mut seen_fine = false;
+    let mut waiting: Vec<Job> = Vec::new();
+    loop {
+        waiting.extend(bench.explorer.take_jobs(Budget::FULL));
+        if waiting.is_empty() {
+            break;
+        }
+        assert!(waiting.len() <= Budget::FULL.tiles + 2);
+        let job = waiting.remove(0);
+        if let Piece::Tile { density, .. } = job.piece {
+            assert!(density == 2 || !seen_fine, "a coarse tile after a fine one");
+            seen_fine |= density == 2;
+        }
+        bench.finish(job.perform());
+        bench.frame();
+    }
+    assert!(seen_fine);
+}
+
+#[test]
+fn moving_sideways_keeps_finished_tiles_and_computes_only_the_new_edge() {
+    let mut bench = Bench::new();
+    bench.settle();
+    let all = bench.explorer.layer.tiles.len();
+    bench.input.key_events.push(HostKeyEvent {
+        key: HostKey::Right,
+        modifiers: Modifiers::default(),
+    });
+    bench.frame();
+    let mut tiles = std::collections::HashSet::new();
+    loop {
+        let jobs = bench.explorer.take_jobs(Budget::FULL);
+        if jobs.is_empty() {
+            break;
+        }
+        for job in jobs {
+            if let Piece::Tile { at, .. } = job.piece {
+                tiles.insert(at);
+            }
+            bench.finish(job.perform());
+        }
+    }
+    assert!(!tiles.is_empty() && tiles.len() * 3 < all, "{tiles:?}");
+}
+
+#[test]
+fn a_zoom_keeps_what_is_under_the_pointer_and_cancels_the_old_tiles() {
+    let mut bench = Bench::new();
+    for job in bench.explorer.take_jobs(Budget::FULL) {
+        bench.finish(job.perform());
+    }
+    let (old, others): (Vec<Job>, Vec<Job>) = bench
+        .explorer
+        .take_jobs(Budget::FULL)
+        .into_iter()
+        .partition(|job| matches!(job.piece, Piece::Tile { .. }));
+    assert_eq!(old.len(), Budget::FULL.tiles);
+    for job in others {
+        bench.finish(job.perform());
+    }
+
+    bench.point_at(300.0, 200.0);
+    let under = bench.explorer.point_under(Point { x: 300.0, y: 200.0 });
+    let scale = bench.explorer.view().scale;
+    bench.input.mouse_wheel_y = 120.0;
+    bench.input.mouse_wheel_precise = true;
+    bench.frame();
+    assert!((bench.explorer.view().scale * 2.0 / scale - 1.0).abs() < 1e-9);
+    let now = bench.explorer.point_under(Point { x: 300.0, y: 200.0 });
+    assert!((now.0 - under.0).abs() < 1e-9 && (now.1 - under.1).abs() < 1e-9);
+
+    for job in old {
+        let done = job.perform();
+        assert!(!done.finished);
+        bench.finish(done);
+    }
+    assert!(bench.explorer.layer.tiles.is_empty());
+    bench.settle();
+}
+
+#[test]
+fn the_old_picture_stays_until_the_new_one_covers_it() {
+    let mut bench = Bench::new();
+    bench.settle();
+    bench.type_text("+");
+    assert!(bench.explorer.beneath.is_some());
+    bench.type_text("+");
+    let beneath = bench.explorer.beneath.as_ref().unwrap();
+    assert_eq!(
+        beneath.id, 0,
+        "an unfinished layer does not replace a finished one"
+    );
+    assert!(!beneath.tiles.is_empty());
+    bench.settle();
+    assert!(bench.explorer.beneath.is_none());
+}
+
+#[test]
+fn a_click_opens_that_points_julia_set_and_the_inset_leads_back() {
+    let mut bench = Bench::new();
+    bench.type_text("+");
+    bench.settle();
+    let before = (bench.screen(), bench.explorer.view());
+
+    let c = bench.explorer.point_under(Point { x: 200.0, y: 150.0 });
+    bench.click(200.0, 150.0);
+    let julia = Fractal::Julia { re: c.0, im: c.1 };
+    assert_eq!(bench.explorer.fractal(), julia);
+    assert_eq!(bench.explorer.view().re, 0.0);
+    // Nothing of the Julia set is ready: the old picture has not moved.
+    let held = bench.screen();
+    let bar = (SIZE.1 - BAR) as usize * SIZE.0 as usize * 4;
+    let changed = (0..bar / 4)
+        .filter(|at| {
+            let point = Point {
+                x: (at % SIZE.0 as usize) as f32,
+                y: (at / SIZE.0 as usize) as f32,
+            };
+            !bench.explorer.over_inset(point)
+                && held[at * 4..at * 4 + 4] != before.0[at * 4..at * 4 + 4]
+        })
+        .count();
+    assert_eq!(changed, 0);
+
+    bench.settle();
+    assert!(bench.explorer.held.is_none() && bench.explorer.beneath.is_none());
+    let inset = bench.explorer.inset_rect().unwrap();
+    bench.click(inset.x + 20.0, inset.y + 20.0);
+    assert_eq!(bench.explorer.fractal(), Fractal::Mandelbrot);
+    assert_eq!(bench.explorer.view(), before.1);
+    bench.settle();
+}
+
+#[test]
+fn a_drag_moves_the_picture_and_is_not_a_click() {
+    let mut bench = Bench::new();
+    bench.point_at(400.0, 300.0);
+    let under = bench.explorer.point_under(Point { x: 400.0, y: 300.0 });
+    bench.input.mouse_pressed = true;
+    bench.input.mouse_down = true;
+    bench.frame();
+    for step in 1..=10 {
+        bench.point_at(400.0 - step as f32 * 9.0, 300.0 + step as f32 * 5.0);
+        bench.frame();
+    }
+    bench.input.mouse_released = true;
+    bench.input.mouse_down = false;
+    bench.frame();
+    assert_eq!(bench.explorer.fractal(), Fractal::Mandelbrot);
+    let now = bench.explorer.point_under(Point { x: 310.0, y: 350.0 });
+    assert!((now.0 - under.0).abs() < 1e-9 && (now.1 - under.1).abs() < 1e-9);
+}
+
+#[test]
+fn a_press_and_release_in_one_frame_is_a_click() {
+    let mut bench = Bench::new();
+    bench.point_at(200.0, 150.0);
+    bench.input.mouse_pressed = true;
+    bench.input.mouse_released = true;
+    bench.frame();
+    assert_ne!(bench.explorer.fractal(), Fractal::Mandelbrot);
+}
+
+#[test]
+fn pictures_are_kept_under_a_bounded_set_of_keys() {
+    let mut bench = Bench::new();
+    bench.settle();
+    for _ in 0..6 {
+        bench.type_text("+");
+        bench.settle();
+        bench.input.key_events.push(HostKeyEvent {
+            key: HostKey::Down,
+            modifiers: Modifiers::default(),
+        });
+        bench.frame();
+        bench.settle();
+    }
+    // Two layers of an 8 by 5 view, and the ring kept around each.
+    assert!(bench.pictures.len() < 180, "{}", bench.pictures.len());
+    assert!(bench.explorer.spare.len() <= Budget::FULL.tiles + 2);
+}
+
+#[test]
+fn zooming_stops_where_double_precision_runs_out_and_still_settles() {
+    let mut bench = Bench::new();
+    bench.explorer.look_at(View {
+        re: -0.743_643_887_037_151,
+        im: 0.131_825_904_205_33,
+        scale: 1e-13,
+    });
+    bench.type_text("++++++++");
+    assert_eq!(bench.explorer.view().scale, DEEPEST);
+    assert!(bench.explorer.place().ends_with("trillion\u{d7} (deepest)"));
+    bench.type_text("[[");
+    bench.settle();
+}
+
+#[test]
+fn a_hot_machine_gets_the_preview_and_no_tiles() {
+    let mut bench = Bench::new();
+    loop {
+        let jobs = bench.explorer.take_jobs(PAUSED);
+        if jobs.is_empty() {
+            break;
+        }
+        for job in jobs {
+            assert!(!matches!(job.piece, Piece::Tile { .. }));
+            bench.finish(job.perform());
+        }
+    }
+    assert!(bench.explorer.settled(PAUSED));
+    assert!(!bench.explorer.settled(Budget::FULL));
+    assert!(bench.explorer.preview.is_some());
+}
+
+#[test]
+fn the_buttons_do_what_they_say() {
+    let mut bench = Bench::new();
+    let (buttons, _) = bench.explorer.buttons();
+    let middle = |rect: Rect| (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+    let steps = bench.explorer.steps();
+    let whole = bench.explorer.view();
+    bench.type_text("+");
+    for (action, rect) in buttons {
+        let (x, y) = middle(rect);
+        bench.click(x, y);
+        match action {
+            Action::Home => assert_eq!(bench.explorer.view(), whole),
+            Action::Palette => assert_eq!(bench.explorer.palette, Palette::Ember),
+            Action::LessDetail => assert_eq!(bench.explorer.steps() * 2, steps),
+            Action::MoreDetail => assert_eq!(bench.explorer.steps(), steps),
+        }
+    }
+    assert_eq!(bench.explorer.fractal(), Fractal::Mandelbrot);
+}
+
+#[test]
+fn numbers_read_as_people_write_them() {
+    assert_eq!(grouped(384), "384");
+    assert_eq!(grouped(12_288), "12,288");
+    assert_eq!(magnification(1.0), "1.0\u{d7}");
+    assert_eq!(magnification(4_096.0), "4,096\u{d7}");
+    assert_eq!(magnification(2.5e6), "2.5 million\u{d7}");
+    assert_eq!(complex(-0.75, -0.1, 2), "\u{2212}0.75 \u{2212} 0.10i");
+}
