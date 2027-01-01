@@ -127,9 +127,9 @@ resident. Frame times were not measured.
 
 ## Not done
 
-- The tour's way back from full screen to a window has only its test
-  (`Screen`); the trial on the Mac ended in full screen. Full screen on Linux
-  and Windows has been compiled and linted, not seen.
+- Full screen on Linux and Windows has been built and linted, not seen. On
+  the Mac, Jay left the tour with Escape on 2027-01-02 and the window came
+  back at its own size (1180x832), using no CPU.
 
 - Not tried by hand: dragging, scrolling and clicking are covered by tests
   with synthetic input, not by a person. Linux and Windows have only CI's
