@@ -35,6 +35,7 @@ impl Bench {
     /// One frame with `input`, then the next one's input is quiet.
     fn frame(&mut self) {
         self.explorer.frame(&self.input, SIZE);
+        self.explorer.advance(1.0 / 60.0, true);
         self.input = InputSnapshot {
             mouse_x: self.input.mouse_x,
             mouse_y: self.input.mouse_y,
@@ -79,18 +80,47 @@ impl Bench {
         self.frame();
     }
 
+    fn press(&mut self, key: HostKey) {
+        self.input.key_events.push(HostKeyEvent {
+            key,
+            modifiers: Modifiers::default(),
+        });
+        self.frame();
+    }
+
+    /// Lets `seconds` of a tour pass, a frame at a time, on a machine that
+    /// finishes `jobs` jobs a frame.
+    fn tour_for(&mut self, seconds: f64, jobs: usize) {
+        for _ in 0..(seconds * 60.0) as usize {
+            self.frame();
+            let budget = Budget {
+                tiles: jobs,
+                fine: true,
+            };
+            for job in self.explorer.take_jobs(budget) {
+                let done = job.perform();
+                self.finish(done);
+            }
+        }
+    }
+
     fn type_text(&mut self, text: &str) {
         self.input.typed_text = text.to_string();
         self.frame();
     }
 
     fn screen(&self) -> Vec<u8> {
+        let mut picture = Vec::new();
+        self.explorer.paint_picture(&mut picture);
         let mut scene = Vec::new();
         self.explorer.paint(false, &mut scene);
         let (width, height) = (SIZE.0 as usize, SIZE.1 as usize);
         let mut pixels = vec![0u8; width * height * 4];
         let mut canvas = RgbaCanvas::new(&mut pixels, width, height);
-        for command in Renderer::new(RendererConfig::default()).encode_paint_ops(&scene) {
+        let renderer = Renderer::new(RendererConfig::default());
+        let mut commands = renderer.encode_render_ops(&picture);
+        commands.extend(renderer.encode_paint_ops(&scene));
+        for command in commands {
             canvas.draw_command(
                 &command,
                 |key| self.pictures.get(key).map(RgbaImage::from),
@@ -388,6 +418,13 @@ fn the_buttons_do_what_they_say() {
             Action::Palette => assert_eq!(bench.explorer.palette, Palette::Ember),
             Action::LessDetail => assert_eq!(bench.explorer.steps() * 2, steps),
             Action::MoreDetail => assert_eq!(bench.explorer.steps(), steps),
+            Action::Tour => {
+                assert!(bench.explorer.is_touring() && bench.explorer.wants_full_screen());
+                bench.press(HostKey::Escape);
+                assert!(!bench.explorer.is_touring() && !bench.explorer.wants_full_screen());
+            }
+            Action::FullScreen => assert!(bench.explorer.wants_full_screen()),
+            other => panic!("{other:?} is for the tour"),
         }
     }
     assert_eq!(bench.explorer.fractal(), Fractal::Mandelbrot);
@@ -401,4 +438,173 @@ fn numbers_read_as_people_write_them() {
     assert_eq!(magnification(4_096.0), "4,096\u{d7}");
     assert_eq!(magnification(2.5e6), "2.5 million\u{d7}");
     assert_eq!(complex(-0.75, -0.1, 2), "\u{2212}0.75 \u{2212} 0.10i");
+}
+
+#[test]
+fn a_tour_opens_zooms_without_a_jump_and_explores_from_where_it_is() {
+    let mut bench = Bench::new();
+    bench.settle();
+    let before = bench.explorer.view();
+    bench.type_text("t");
+    assert!(bench.explorer.is_touring() && bench.explorer.wants_full_screen());
+    bench.tour_for(4.0, 8);
+
+    // The camera only goes deeper, and never by more than its pace allows.
+    let mut depth = bench.explorer.tour.as_ref().unwrap().shown().0.scale;
+    let start = depth;
+    for _ in 0..240 {
+        bench.tour_for(1.0 / 60.0, 8);
+        let (view, layers) = bench.explorer.tour.as_ref().unwrap().shown();
+        assert!(!layers.is_empty() && layers[0].0.covers_view);
+        let doublings = (depth / view.scale).log2();
+        assert!((0.0..0.4 / 60.0 + 1e-6).contains(&doublings), "{doublings}");
+        depth = view.scale;
+    }
+    assert!(start / depth > 2.0, "{}", start / depth);
+
+    // A press takes over there: the same picture, in the explorer's hands.
+    bench.point_at(300.0, 200.0);
+    bench.frame();
+    let touring = bench.screen();
+    bench.input.mouse_pressed = true;
+    bench.input.mouse_down = true;
+    bench.frame();
+    assert!(!bench.explorer.is_touring());
+    assert!(bench.explorer.wants_full_screen(), "the screen stays full");
+    assert_eq!(bench.explorer.fractal(), Fractal::Mandelbrot);
+    assert_ne!(bench.explorer.view(), before);
+    let exploring = bench.screen();
+    let (mut same, mut all) = (0, 0);
+    for y in (10..380).step_by(3) {
+        for x in (10..890).step_by(3) {
+            let at = (y * SIZE.0 as usize + x) * 4;
+            let near = (0..3).all(|c| touring[at + c].abs_diff(exploring[at + c]) < 60);
+            same += usize::from(near);
+            all += 1;
+        }
+    }
+    assert!(same * 10 > all * 9, "{same} of {all}");
+    bench.input.mouse_released = true;
+    bench.input.mouse_down = false;
+    bench.frame();
+    assert_eq!(
+        bench.explorer.fractal(),
+        Fractal::Mandelbrot,
+        "taking hold is not a click"
+    );
+}
+
+#[test]
+fn a_slow_machine_slows_the_camera_and_never_shows_a_hole() {
+    let mut bench = Bench::new();
+    bench.explorer.start_tour(false);
+    assert!(!bench.explorer.wants_full_screen());
+    bench.tour_for(3.0, 0);
+    assert!(!bench.explorer.tour.as_ref().unwrap().shows_picture());
+    // Nothing moves while it waits, so nothing asks for frames but the bar.
+    assert_ne!(
+        bench.explorer.demand(),
+        FrameDemand::after(Duration::from_millis(16))
+    );
+    bench.tour_for(4.0, 4);
+    assert!(bench.explorer.tour.as_ref().unwrap().shows_picture());
+    bench.tour_for(12.0, 0);
+    let (view, layers) = bench.explorer.tour.as_ref().unwrap().shown();
+    assert!(layers[0].0.covers_view);
+    let stuck = view.scale;
+    bench.tour_for(1.0, 0);
+    let (view, _) = bench.explorer.tour.as_ref().unwrap().shown();
+    assert!((stuck / view.scale).log2() < 0.01);
+}
+
+#[test]
+fn a_tour_moves_on_pauses_and_gives_the_old_view_back() {
+    let mut bench = Bench::new();
+    bench.type_text("+");
+    bench.settle();
+    let (before, picture) = (bench.explorer.view(), bench.screen());
+    bench.explorer.start_tour(false);
+    bench.tour_for(3.0, 8);
+    let name = |bench: &Bench| bench.explorer.tour.as_ref().unwrap().place();
+    assert!(name(&bench).starts_with("A smaller self"));
+    bench.press(HostKey::Right);
+    bench.tour_for(3.0, 8);
+    assert!(
+        name(&bench).starts_with("Julia's dragon"),
+        "{}",
+        name(&bench)
+    );
+    bench.press(HostKey::Left);
+    bench.press(HostKey::Left);
+    bench.tour_for(3.0, 8);
+    assert!(
+        name(&bench).starts_with("Seahorse galaxies"),
+        "{}",
+        name(&bench)
+    );
+
+    bench.press(HostKey::Space);
+    let (at, _) = bench.explorer.tour.as_ref().unwrap().shown();
+    bench.tour_for(1.0, 8);
+    assert_eq!(bench.explorer.tour.as_ref().unwrap().shown().0, at);
+    assert_eq!(bench.explorer.demand(), FrameDemand::idle());
+
+    bench.press(HostKey::Escape);
+    assert!(!bench.explorer.is_touring());
+    assert_eq!(bench.explorer.view(), before);
+    bench.settle();
+    assert!(bench.screen() == picture, "the same picture as before");
+}
+
+#[test]
+fn a_tour_goes_dark_and_on_by_itself_and_hides_the_pointer() {
+    let mut bench = Bench::new();
+    bench.explorer.start_tour(false);
+    let mut hidden = false;
+    let mut names = std::collections::HashSet::new();
+    for _ in 0..60 {
+        bench.tour_for(1.0, 8);
+        hidden |= bench.explorer.take_hide_pointer();
+        let place = bench.explorer.tour.as_ref().unwrap().place();
+        names.insert(place.split("   ").next().unwrap().to_string());
+        if names.len() > 1 {
+            break;
+        }
+    }
+    assert!(hidden);
+    assert!(names.contains("A smaller self") && names.contains("Julia's dragon"));
+    // Storage passes from zoom to zoom.
+    assert!(
+        bench.pictures.len() < 5 * 8 * 6 + 2,
+        "{}",
+        bench.pictures.len()
+    );
+}
+
+#[test]
+fn every_stop_of_the_tour_ends_on_something_to_see() {
+    for stop in tour::route() {
+        let (width, height) = (160, 90);
+        let scale = stop.across / f64::from(SIZE.0);
+        let spacing = stop.across / f64::from(width);
+        assert!(scale > DEEPEST, "{}", stop.name);
+        let block = Block {
+            fractal: stop.fractal,
+            steps: steps_for(scale, stop.detail),
+            palette: stop.palette,
+            left: stop.re - spacing * f64::from(width) / 2.0,
+            top: stop.im + spacing * f64::from(height) / 2.0,
+            spacing,
+            width,
+            height,
+        };
+        let mut pixels = Vec::new();
+        assert!(block.draw(&AtomicBool::new(false), &mut pixels));
+        let inside = crate::palette::INSIDE;
+        let (pixels, _) = pixels.as_chunks::<4>();
+        let black = pixels.iter().filter(|p| p[..3] == inside[..3]).count();
+        let colours: std::collections::HashSet<_> = pixels.iter().collect();
+        assert!(black * 3 < pixels.len(), "{} is mostly black", stop.name);
+        assert!(colours.len() > 100, "{} has nothing in it", stop.name);
+    }
 }

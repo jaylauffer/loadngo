@@ -10,8 +10,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use loadngo_host_core::{DecodedImage, HostKey, InputSnapshot};
+use loadngo_host_core::{DecodedImage, FrameDemand, HostKey, InputSnapshot, RenderOp};
 use ui_core::{
     Color, HorizontalAlign, PaintOp, Point, PointerButton, Rect, TextLayoutMode, TextOverflow,
     TextStyle, TextVerticalMetricMode, VerticalAlign,
@@ -19,6 +20,9 @@ use ui_core::{
 
 use crate::fractal::{Block, Fractal};
 use crate::palette::Palette;
+
+mod tour;
+use tour::Tour;
 
 /// A tile's side, in points.
 const TILE: f64 = 128.0;
@@ -147,12 +151,47 @@ struct Layer {
     covers_view: bool,
 }
 
+impl Layer {
+    fn is_computing(&self, at: (i64, i64), running: &[Piece]) -> bool {
+        running.iter().any(|piece| {
+            matches!(piece, Piece::Tile { layer, at: there, .. }
+                if *layer == self.id && *there == at)
+        })
+    }
+
+    fn tile(&self, at: (i64, i64), density: u32) -> (Piece, Block) {
+        let samples = TILE as u32 * density;
+        let block = Block {
+            fractal: self.subject.fractal,
+            steps: self.subject.steps,
+            palette: self.subject.palette,
+            left: self.re + at.0 as f64 * TILE * self.scale,
+            top: self.im - at.1 as f64 * TILE * self.scale,
+            spacing: self.scale / f64::from(density),
+            width: samples,
+            height: samples,
+        };
+        let piece = Piece::Tile {
+            layer: self.id,
+            at,
+            density,
+        };
+        (piece, block)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     Home,
     Palette,
     LessDetail,
     MoreDetail,
+    Tour,
+    FullScreen,
+    Pause,
+    Next,
+    Explore,
+    Leave,
 }
 
 struct Press {
@@ -184,6 +223,12 @@ pub struct Explorer {
     /// After a switch of fractal, the view the old picture keeps until the
     /// new one has something to show.
     held: Option<View>,
+
+    tour: Option<Tour>,
+    /// Where the next tour starts: after the last place the one before saw.
+    next_stop: usize,
+    full_screen: bool,
+    hide_pointer: bool,
 
     running: Vec<Piece>,
     /// Texture keys are reused, never abandoned: a host keeps every key it
@@ -221,6 +266,10 @@ impl Explorer {
             preview: None,
             inset: None,
             held: None,
+            tour: None,
+            next_stop: 0,
+            full_screen: false,
+            hide_pointer: false,
             running: Vec::new(),
             slots: Vec::new(),
             free_slots: Vec::new(),
@@ -265,16 +314,25 @@ impl Explorer {
         };
         let moved = pointer != self.pointer;
         self.pointer = pointer;
+        let was_touring = self.tour.is_some();
+        if was_touring {
+            self.tour_input(input, moved);
+            if self.tour.is_some() {
+                return;
+            }
+        }
         let over_picture = self.picture().contains(pointer) && !self.over_inset(pointer);
 
         if input.mouse_pressed && input.mouse_button == PointerButton::Primary {
-            if let Some(action) = self.button_at(pointer) {
+            if let Some(action) = self.button_at(pointer).filter(|_| !was_touring) {
                 self.act(action);
             } else if self.picture().contains(pointer) {
                 self.press = Some(Press {
                     at: pointer,
                     last: pointer,
-                    dragging: false,
+                    // A press that ended the tour takes hold of the picture;
+                    // it is not also a click on it.
+                    dragging: was_touring,
                 });
             }
         }
@@ -304,7 +362,12 @@ impl Explorer {
             };
             self.zoom(f64::from(doublings), pointer);
         }
-        self.keys(input);
+        if !was_touring {
+            self.keys(input);
+        }
+        if self.tour.is_some() {
+            return;
+        }
 
         if moved && over_picture && self.press.is_none() && self.fractal == Fractal::Mandelbrot {
             self.constant = self.point_under(pointer);
@@ -323,6 +386,7 @@ impl Explorer {
                 HostKey::Down => self.pan(0.0, down),
                 HostKey::Home => self.act(Action::Home),
                 HostKey::Escape if self.fractal != Fractal::Mandelbrot => self.leave_julia(),
+                HostKey::Escape => self.full_screen = false,
                 _ => {}
             }
         }
@@ -333,6 +397,8 @@ impl Explorer {
                 '[' => self.act(Action::LessDetail),
                 ']' => self.act(Action::MoreDetail),
                 'c' | 'C' => self.act(Action::Palette),
+                'f' | 'F' => self.act(Action::FullScreen),
+                't' | 'T' => self.act(Action::Tour),
                 _ => {}
             }
         }
@@ -347,7 +413,168 @@ impl Explorer {
             Action::Palette => self.palette = self.palette.next(),
             Action::LessDetail => self.detail = (self.detail - 1).max(*DETAIL.start()),
             Action::MoreDetail => self.detail = (self.detail + 1).min(*DETAIL.end()),
+            Action::Tour => self.start_tour(true),
+            Action::FullScreen => self.full_screen = !self.full_screen,
+            Action::Pause => {
+                if let Some(tour) = &mut self.tour {
+                    tour.paused = !tour.paused;
+                    tour.show_bar();
+                }
+            }
+            Action::Next => {
+                if let Some(tour) = &mut self.tour {
+                    tour.go(1);
+                }
+            }
+            Action::Explore => self.explore_here(),
+            Action::Leave => self.leave_tour(),
         }
+    }
+
+    // ---- tour ----
+
+    /// Starts the tour, in full screen or in the window as it is.
+    pub fn start_tour(&mut self, full_screen: bool) {
+        let takes_screen = full_screen && !self.full_screen;
+        self.full_screen |= full_screen;
+        self.press = None;
+        self.tour = Some(Tour::new(self.next_stop, self.size, takes_screen));
+    }
+
+    fn tour_input(&mut self, input: &InputSnapshot, moved: bool) {
+        let Some(tour) = &mut self.tour else {
+            return;
+        };
+        if moved {
+            tour.show_bar();
+        }
+        for event in &input.key_events {
+            let Some(tour) = &mut self.tour else {
+                return;
+            };
+            match event.key {
+                HostKey::Escape => self.leave_tour(),
+                HostKey::Space => self.act(Action::Pause),
+                HostKey::Right => tour.go(1),
+                HostKey::Left => tour.go(-1),
+                HostKey::Enter => self.explore_here(),
+                _ => {}
+            }
+        }
+        for typed in input.typed_text.chars() {
+            match typed {
+                't' | 'T' => self.leave_tour(),
+                'f' | 'F' => {
+                    self.leave_tour();
+                    self.full_screen = false;
+                }
+                _ => {}
+            }
+        }
+        if input.mouse_pressed && input.mouse_button == PointerButton::Primary {
+            match self.button_at(self.pointer) {
+                Some(action) => self.act(action),
+                None => self.explore_here(),
+            }
+        } else if input.mouse_wheel_y != 0.0 {
+            self.explore_here();
+        }
+    }
+
+    fn leave_tour(&mut self) {
+        if let Some(tour) = self.tour.take() {
+            self.full_screen &= !tour.took_screen;
+            let (_, _, shown, others) = tour.end();
+            for layer in others.into_iter().chain(shown) {
+                self.retire(Some(layer));
+            }
+            self.update_layers();
+        }
+    }
+
+    /// Ends the tour where it is, with its picture in the explorer's hands.
+    fn explore_here(&mut self) {
+        let Some(tour) = self.tour.take_if(|tour| tour.shows_picture()) else {
+            return;
+        };
+        self.detail = tour.detail();
+        let (view, subject, shown, others) = tour.end();
+        for layer in others {
+            self.retire(Some(layer));
+        }
+        self.left_at = match (self.fractal, subject.fractal) {
+            (_, Fractal::Mandelbrot) => None,
+            (Fractal::Mandelbrot, _) => Some((self.view, self.at_home)),
+            _ => self.left_at,
+        };
+        self.fractal = subject.fractal;
+        if let Fractal::Julia { re, im } = subject.fractal {
+            self.constant = (re, im);
+        }
+        self.palette = subject.palette;
+        // The explorer's middle is higher than the tour's, by half the bar.
+        self.look_at(View {
+            im: view.im + f64::from(BAR) * 0.5 * view.scale,
+            ..view
+        });
+        self.preview = None;
+        self.held = None;
+        let old = self.beneath.take();
+        self.retire(old);
+        self.beneath = shown;
+        self.update_layers();
+    }
+
+    /// Lets time pass: `seconds` since the last call. A tour nobody can
+    /// watch waits.
+    pub fn advance(&mut self, seconds: f64, watched: bool) {
+        let Some(tour) = &mut self.tour else {
+            return;
+        };
+        let (dark, bar_gone) = tour.advance(seconds, watched, self.size);
+        let passed = tour.keep_layers(self.size, &mut self.layers_made);
+        self.next_stop = tour.stop_after();
+        self.hide_pointer |= bar_gone;
+        for layer in passed {
+            self.retire(Some(layer));
+        }
+        if dark {
+            // The explorer's own tiles are out of sight; the tour can use
+            // their storage.
+            let fresh = new_layer(self.layers_made, self.view, self.subject());
+            self.layers_made += 1;
+            let old = std::mem::replace(&mut self.layer, fresh);
+            self.retire(Some(old));
+            let beneath = self.beneath.take();
+            self.retire(beneath);
+        }
+    }
+
+    pub fn is_touring(&self) -> bool {
+        self.tour.is_some()
+    }
+
+    /// When the next frame is needed if nothing else brings one.
+    pub fn demand(&self) -> FrameDemand {
+        self.tour.as_ref().map_or(FrameDemand::idle(), Tour::demand)
+    }
+
+    /// Whether the window should be in full screen.
+    pub fn wants_full_screen(&self) -> bool {
+        self.full_screen
+    }
+
+    /// Takes note that the window entered or left full screen by other means.
+    pub fn full_screen_changed(&mut self, on: bool) {
+        self.full_screen = on;
+        if !on {
+            self.leave_tour();
+        }
+    }
+
+    /// Whether the pointer should be hidden now, until it moves.
+    pub fn take_hide_pointer(&mut self) -> bool {
+        std::mem::take(&mut self.hide_pointer)
     }
 
     fn click(&mut self, at: Point) {
@@ -460,8 +687,8 @@ impl Explorer {
         self.inset_rect().is_some_and(|rect| rect.contains(at))
     }
 
-    /// The bar's buttons, and where the step count goes between the last two.
-    fn buttons(&self) -> ([(Action, Rect); 4], Rect) {
+    /// The bar's buttons, and where the step count goes among them.
+    fn buttons(&self) -> (Vec<(Action, Rect)>, Option<Rect>) {
         let y = self.size.1 - BAR + 8.0;
         let mut x = 10.0;
         let mut next = |width: f32, gap: f32| {
@@ -474,12 +701,26 @@ impl Explorer {
             x += width + gap;
             rect
         };
+        if let Some(tour) = &self.tour {
+            if !tour.shows_bar() {
+                return (Vec::new(), None);
+            }
+            let buttons = vec![
+                (Action::Pause, next(84.0, 8.0)),
+                (Action::Next, next(64.0, 8.0)),
+                (Action::Explore, next(104.0, 8.0)),
+                (Action::Leave, next(92.0, 16.0)),
+            ];
+            return (buttons, None);
+        }
         let home = (Action::Home, next(96.0, 8.0));
         let palette = (Action::Palette, next(84.0, 8.0));
         let less = (Action::LessDetail, next(28.0, 0.0));
         let steps = next(104.0, 0.0);
-        let more = (Action::MoreDetail, next(28.0, 16.0));
-        ([home, palette, less, more], steps)
+        let more = (Action::MoreDetail, next(28.0, 8.0));
+        let tour = (Action::Tour, next(64.0, 8.0));
+        let screen = (Action::FullScreen, next(128.0, 16.0));
+        (vec![home, palette, less, more, tour, screen], Some(steps))
     }
 
     fn button_at(&self, at: Point) -> Option<Action> {
@@ -494,8 +735,7 @@ impl Explorer {
 
     /// Where a layer's grid starts on the window when looking from `view`,
     /// and how long its tiles' sides are there.
-    fn grid(&self, layer: &Layer, view: View) -> ((f64, f64), f64) {
-        let middle = self.middle();
+    fn grid(layer: &Layer, view: View, middle: Point) -> ((f64, f64), f64) {
         let mut x = (layer.re - view.re) / view.scale;
         let mut y = (view.im - layer.im) / view.scale;
         x += f64::from(middle.x);
@@ -510,7 +750,7 @@ impl Explorer {
 
     /// The current layer's tiles the view shows.
     fn tiles_in_view(&self) -> (std::ops::Range<i64>, std::ops::Range<i64>) {
-        let ((x, y), side) = self.grid(&self.layer, self.view);
+        let ((x, y), side) = Self::grid(&self.layer, self.view, self.middle());
         let picture = self.picture();
         let range = |start: f64, length: f32| {
             let first = (-start / side).floor() as i64;
@@ -559,6 +799,7 @@ impl Explorer {
 
     fn retire(&mut self, layer: Option<Layer>) {
         if let Some(layer) = layer {
+            layer.cancelled.store(true, Ordering::Relaxed);
             self.free_slots
                 .extend(layer.tiles.into_values().map(|tile| tile.slot));
         }
@@ -588,9 +829,12 @@ impl Explorer {
                 piece,
                 block,
                 cancelled: match piece {
-                    Piece::Tile { .. } => Arc::clone(&self.layer.cancelled),
+                    Piece::Tile { layer, .. } => self
+                        .layer_mut(layer)
+                        .map(|layer| Arc::clone(&layer.cancelled))
+                        .unwrap_or_default(),
                     // These always finish, so a long zoom keeps showing news.
-                    _ => Arc::new(AtomicBool::new(false)),
+                    _ => Arc::default(),
                 },
                 rgba: self.spare.pop().unwrap_or_default(),
             });
@@ -603,6 +847,13 @@ impl Explorer {
         self.running.is_empty() && self.next_piece(budget).is_none()
     }
 
+    fn layer_mut(&mut self, id: u64) -> Option<&mut Layer> {
+        if self.layer.id == id {
+            return Some(&mut self.layer);
+        }
+        self.tour.as_mut().and_then(|tour| tour.layer_mut(id))
+    }
+
     fn next_piece(&self, budget: Budget) -> Option<(Piece, Block)> {
         let mut inset = false;
         let mut preview = false;
@@ -613,6 +864,11 @@ impl Explorer {
                 Piece::Preview { .. } => preview = true,
                 Piece::Tile { .. } => tiles += 1,
             }
+        }
+        if let Some(tour) = &self.tour {
+            return (tiles < budget.tiles)
+                .then(|| tour.next_tile(self.size, &self.running))
+                .flatten();
         }
         if !preview && !self.preview_serves() {
             return Some(self.preview_piece());
@@ -711,7 +967,7 @@ impl Explorer {
     /// anywhere, and outward from the pointer.
     fn tile_piece(&self, budget: Budget) -> Option<(Piece, Block)> {
         let layer = &self.layer;
-        let ((x, y), side) = self.grid(layer, self.view);
+        let ((x, y), side) = Self::grid(layer, self.view, self.middle());
         let focus = if self.picture().contains(self.pointer) {
             self.pointer
         } else {
@@ -727,11 +983,7 @@ impl Explorer {
                     Some(tile) if budget.fine && tile.density < DENSITIES[1] => DENSITIES[1],
                     Some(_) => continue,
                 };
-                let running = self.running.iter().any(|piece| {
-                    matches!(piece, Piece::Tile { layer: id, at: there, .. }
-                        if *id == layer.id && *there == at)
-                });
-                if running {
+                if layer.is_computing(at, &self.running) {
                     continue;
                 }
                 let off_x = x + (column as f64 + 0.5) * side - f64::from(focus.x);
@@ -743,23 +995,7 @@ impl Explorer {
             }
         }
         let ((density, _), at) = best?;
-        let samples = TILE as u32 * density;
-        let block = Block {
-            fractal: layer.subject.fractal,
-            steps: layer.subject.steps,
-            palette: layer.subject.palette,
-            left: layer.re + at.0 as f64 * TILE * layer.scale,
-            top: layer.im - at.1 as f64 * TILE * layer.scale,
-            spacing: layer.scale / f64::from(density),
-            width: samples,
-            height: samples,
-        };
-        let piece = Piece::Tile {
-            layer: layer.id,
-            at,
-            density,
-        };
-        Some((piece, block))
+        Some(layer.tile(at, density))
     }
 
     /// Takes a finished job back.
@@ -781,19 +1017,25 @@ impl Explorer {
                 self.inset = Some((subject, density));
                 INSET_KEY.to_string()
             }
-            Piece::Tile { layer, at, density } if layer == self.layer.id => {
-                let slot = match self.layer.tiles.get(&at) {
-                    Some(tile) => tile.slot,
+            Piece::Tile { layer, at, density } => {
+                let Some(there) = self.layer_mut(layer).map(|layer| layer.tiles.get(&at)) else {
+                    self.recycle(done.image);
+                    return;
+                };
+                let slot = match there.map(|tile| tile.slot) {
+                    Some(slot) => slot,
                     None => self.free_slots.pop().unwrap_or_else(|| {
                         self.slots
                             .push(format!("fractal-tile-{}", self.slots.len()));
                         self.slots.len() - 1
                     }),
                 };
-                self.layer.tiles.insert(at, Tile { slot, density });
+                if let Some(layer) = self.layer_mut(layer) {
+                    layer.tiles.insert(at, Tile { slot, density });
+                }
                 self.slots[slot].clone()
             }
-            Piece::Preview { .. } | Piece::Tile { .. } => {
+            Piece::Preview { .. } => {
                 self.recycle(done.image);
                 return;
             }
@@ -822,35 +1064,88 @@ impl Explorer {
 
     // ---- paint ----
 
-    pub fn paint(&self, cooling: bool, scene: &mut Vec<PaintOp>) {
+    /// Paints the picture, which goes under [`Self::paint`]'s ops.
+    pub fn paint_picture(&self, scene: &mut Vec<RenderOp>) {
+        if let Some(tour) = self.tour.as_ref().filter(|tour| !tour.is_entering()) {
+            if tour.shows_picture() {
+                let middle = Point {
+                    x: self.size.0 * 0.5,
+                    y: self.size.1 * 0.5,
+                };
+                let (view, layers) = tour.shown();
+                for (layer, strength) in layers {
+                    self.paint_layer(layer, view, middle, strength, scene);
+                }
+            }
+            return;
+        }
         let view = self.held.unwrap_or(self.view);
+        let middle = self.middle();
         if let Some((from, _, samples)) = self.preview {
-            let middle = self.middle();
             let side = |samples: u32| f64::from(samples) * PREVIEW_STEP * from.scale / view.scale;
             let (width, height) = (side(samples.0), side(samples.1));
             let x = f64::from(middle.x) + (from.re - view.re) / view.scale - width * 0.5;
             let y = f64::from(middle.y) + (view.im - from.im) / view.scale - height * 0.5;
-            scene.push(PaintOp::BlitImage {
+            scene.push(RenderOp::BlitImage {
                 rect: rect(x, y, width, height),
                 image_key: PREVIEW_KEY.to_string(),
+                alpha: 1.0,
             });
         }
         for layer in self.beneath.iter().chain([&self.layer]) {
-            self.paint_layer(layer, view, scene);
+            self.paint_layer(layer, view, middle, 1.0, scene);
         }
-        self.paint_inset(scene);
-        self.paint_bar(cooling, scene);
     }
 
-    fn paint_layer(&self, layer: &Layer, view: View, scene: &mut Vec<PaintOp>) {
-        let ((x, y), side) = self.grid(layer, view);
+    /// Paints what goes over the picture.
+    pub fn paint(&self, cooling: bool, scene: &mut Vec<PaintOp>) {
+        let Some(tour) = &self.tour else {
+            self.paint_inset(scene);
+            self.paint_bar(cooling, scene);
+            return;
+        };
+        if tour.is_entering() {
+            self.paint_inset(scene);
+        }
+        if tour.shade() > 0.0 {
+            scene.push(PaintOp::FillRect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: self.size.0,
+                    height: self.size.1,
+                },
+                color: Color::rgba(0, 0, 0, (tour.shade() * 255.0).round() as u8),
+            });
+        }
+        if tour.shows_bar() {
+            self.paint_bar(cooling, scene);
+        }
+    }
+
+    fn paint_layer(
+        &self,
+        layer: &Layer,
+        view: View,
+        middle: Point,
+        alpha: f32,
+        scene: &mut Vec<RenderOp>,
+    ) {
+        let ((x, y), side) = Self::grid(layer, view, middle);
         let (width, height) = (f64::from(self.size.0), f64::from(self.size.1));
         for ((column, row), tile) in &layer.tiles {
             let (left, top) = (x + *column as f64 * side, y + *row as f64 * side);
             if left < width && top < height && left + side > 0.0 && top + side > 0.0 {
-                scene.push(PaintOp::BlitImage {
+                // A hair larger, so that rounding leaves no gap between two.
+                let side = if layer.scale == view.scale {
+                    side
+                } else {
+                    side + 0.01
+                };
+                scene.push(RenderOp::BlitImage {
                     rect: rect(left, top, side, side),
                     image_key: self.slots[tile.slot].clone(),
+                    alpha,
                 });
             }
         }
@@ -900,6 +1195,7 @@ impl Explorer {
             color: PANEL,
         });
         let (buttons, steps) = self.buttons();
+        let left = buttons.last().map_or(0.0, |(_, rect)| rect.right()) + 16.0;
         for (action, rect) in buttons {
             let hot = rect.contains(self.pointer);
             scene.push(PaintOp::FillRect {
@@ -911,19 +1207,31 @@ impl Explorer {
                 Action::Palette => self.palette.name(),
                 Action::LessDetail => "\u{2212}",
                 Action::MoreDetail => "+",
+                Action::Tour => "Tour",
+                Action::FullScreen if self.full_screen => "Leave full screen",
+                Action::FullScreen => "Full screen",
+                Action::Pause if self.tour.as_ref().is_some_and(|tour| tour.paused) => "Resume",
+                Action::Pause => "Pause",
+                Action::Next => "Next",
+                Action::Explore => "Explore here",
+                Action::Leave => "Leave tour",
             };
             text(scene, rect, label, TEXT, HorizontalAlign::Center);
         }
-        let count = format!("{} steps", grouped(self.steps()));
-        text(scene, steps, &count, TEXT, HorizontalAlign::Center);
+        if let Some(steps) = steps {
+            let count = format!("{} steps", grouped(self.steps()));
+            text(scene, steps, &count, TEXT, HorizontalAlign::Center);
+        }
 
-        let left = buttons[3].1.right() + 16.0;
         let place = Rect {
             x: left,
             width: bar.width - left - 14.0,
             ..bar
         };
-        let mut words = self.place();
+        let mut words = match &self.tour {
+            Some(tour) => tour.place(),
+            None => self.place(),
+        };
         if cooling {
             words = format!("Slowed to let the machine cool   {words}");
         }

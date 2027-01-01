@@ -24,10 +24,18 @@ Without --render it opens the window:
   scroll, + and -          zoom (scrolling zooms where the pointer is)
   click the picture        open the Julia set of that point
   click the small picture  change between the Mandelbrot set and the Julia set
-  Escape                   return from a Julia set
+  Escape                   return from a Julia set; leave full screen
   Home                     show the whole set
   C                        next colours
   [ and ]                  halve or double the step limit
+  F                        full screen
+  T                        the tour: one long zoom after another, full screen
+
+On the tour:
+  Right, Left              the next place, the one before
+  Space                    pause
+  click, scroll, Enter     stop there and explore
+  Escape                   leave the tour
 
 PLACE, where to look or start looking:
   --at RE,IM       optional. The middle of the picture. Default -0.65,0, or 0,0
@@ -39,6 +47,8 @@ PLACE, where to look or start looking:
   --palette NAME   optional. Dawn, Ember, Lagoon or Silver. Default Dawn.
 
 OPTIONS:
+  --tour WHERE     optional. Open on the tour, in full screen (screen) or in
+                   the window (window).
   --render PNG     optional. Write one picture to this file and open no window.
   --size WxH       optional, with --render. Pixels, up to 16384 a side.
                    Default 1920x1080.
@@ -51,9 +61,17 @@ EXAMPLES:
   fractal_explorer --render spiral.png --at -0.7436439,0.1318259 --across 0.00001 --steps 4000
 ";
 
+/// Whether the window opens on the tour, and how large.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tour {
+    FullScreen,
+    Window,
+}
+
 /// Where to look.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Place {
+    tour: Option<Tour>,
     at: Option<(f64, f64)>,
     across: Option<f64>,
     fractal: Fractal,
@@ -108,6 +126,7 @@ fn parse(args: &[String]) -> Result<Mode, String> {
         return Ok(Mode::Help);
     }
     let mut place = Place {
+        tour: None,
         at: None,
         across: None,
         fractal: Fractal::Mandelbrot,
@@ -129,6 +148,13 @@ fn parse(args: &[String]) -> Result<Mode, String> {
                 let limit = given.parse().ok().filter(|n| (1..=10_000_000).contains(n));
                 steps = Some(limit.ok_or_else(wrong)?);
             }
+            "--tour" => {
+                place.tour = Some(match given {
+                    "screen" => Tour::FullScreen,
+                    "window" => Tour::Window,
+                    _ => return Err(wrong()),
+                });
+            }
             "--at" => place.at = Some(point(given).ok_or_else(wrong)?),
             "--across" => {
                 let span = given.parse().ok();
@@ -144,6 +170,7 @@ fn parse(args: &[String]) -> Result<Mode, String> {
         }
     }
     match out {
+        Some(_) if place.tour.is_some() => Err("--tour does not go with --render".to_string()),
         Some(out) => Ok(Mode::Render(Picture {
             out,
             size: pixels.unwrap_or((1920, 1080)),
@@ -281,7 +308,7 @@ fn console(error: bool) -> Box<dyn std::io::Write> {
 mod window {
     use std::time::{Duration, Instant};
 
-    use super::Place;
+    use super::{Place, Tour};
     use fractal_explorer::explorer::{Budget, Done, Explorer, View};
     use fractal_explorer::fractal::Fractal;
     use loadngo_host_core::{FrameDemand, WindowDescriptor};
@@ -339,6 +366,55 @@ mod window {
         }
     }
 
+    /// Brings the window's full screen and the explorer's wish for it
+    /// together. The system takes a moment over the change, and a person can
+    /// make it by other means, such as the window's own green button.
+    #[derive(Default)]
+    pub struct Screen {
+        wish: bool,
+        asked: Option<Instant>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Step {
+        None,
+        /// Ask the system for this.
+        Ask(bool),
+        /// Go by what the window is.
+        Accept(bool),
+    }
+
+    impl Screen {
+        /// Longer than any system's animation.
+        pub const PATIENCE: Duration = Duration::from_secs(3);
+
+        pub fn follow(&mut self, wanted: bool, is: bool, now: Instant) -> Step {
+            let new_wish = wanted != self.wish;
+            self.wish = wanted;
+            if wanted == is {
+                self.asked = None;
+                return Step::None;
+            }
+            if new_wish {
+                self.asked = Some(now);
+                return Step::Ask(wanted);
+            }
+            if self
+                .asked
+                .is_some_and(|asked| now.duration_since(asked) < Self::PATIENCE)
+            {
+                return Step::None;
+            }
+            self.asked = None;
+            self.wish = is;
+            Step::Accept(is)
+        }
+
+        fn is_changing(&self) -> bool {
+            self.asked.is_some()
+        }
+    }
+
     pub fn open(place: Place) {
         loadngo_host_desktop::launch(
             WindowDescriptor {
@@ -370,9 +446,15 @@ mod window {
                     .map_or(whole.scale, |across| across / f64::from(WIDTH)),
             });
         }
+        if let Some(tour) = place.tour {
+            explorer.start_tour(tour == Tour::FullScreen);
+        }
         let mut heat = Heat::new();
         let mut running: Vec<Offloaded<Done>> = Vec::new();
+        let mut picture = Vec::new();
         let mut scene = Vec::new();
+        let mut screen = Screen::default();
+        let mut before = Instant::now();
 
         loop {
             let frame = loadngo_host_desktop::capture_frame();
@@ -395,6 +477,18 @@ mod window {
             }
 
             explorer.frame(&frame.input, (frame.surface.width, frame.surface.height));
+            let now = Instant::now();
+            explorer.advance(now.duration_since(before).as_secs_f64(), frame.focused);
+            before = now;
+            let full = loadngo_host_desktop::is_fullscreen();
+            match screen.follow(explorer.wants_full_screen(), full, now) {
+                Step::None => {}
+                Step::Ask(on) => loadngo_host_desktop::set_fullscreen(on),
+                Step::Accept(on) => explorer.full_screen_changed(on),
+            }
+            if explorer.take_hide_pointer() {
+                loadngo_host_desktop::hide_pointer_until_moved();
+            }
 
             let unfinished = !explorer.settled(Budget::FULL);
             let budget = if unfinished {
@@ -414,17 +508,25 @@ mod window {
                 explorer.recycle(image);
             }
 
+            picture.clear();
+            explorer.paint_picture(&mut picture);
             scene.clear();
             explorer.paint(budget != Budget::FULL, &mut scene);
             loadngo_host_desktop::clear(ui_core::Color::rgba(0x06, 0x07, 0x0c, 0xff));
+            loadngo_host_desktop::render_ops(&picture, None);
             loadngo_host_desktop::render_widget_paint_ops(&scene);
 
-            // Input and finished pieces bring the next frame. Only work held
-            // back for heat needs a deadline, to look again.
-            let demand = if unfinished && running.is_empty() {
-                FrameDemand::idle_until(Heat::EVERY)
-            } else {
-                FrameDemand::idle()
+            // Input and finished pieces bring the next frame. Only a moving
+            // tour asks for frames; work held back for heat, and a window on
+            // its way in or out of full screen, need a deadline to look again.
+            let demand = match explorer.demand() {
+                FrameDemand::Idle if screen.is_changing() => {
+                    FrameDemand::idle_until(Duration::from_millis(100))
+                }
+                FrameDemand::Idle if unfinished && running.is_empty() => {
+                    FrameDemand::idle_until(Heat::EVERY)
+                }
+                demand => demand,
             };
             loadngo_host_desktop::next_frame(demand).await;
         }
@@ -444,6 +546,7 @@ mod tests {
     #[test]
     fn the_command_line_opens_the_window_or_draws_and_refuses_the_rest() {
         let whole = Place {
+            tour: None,
             at: None,
             across: None,
             fractal: Fractal::Mandelbrot,
@@ -458,6 +561,11 @@ mod tests {
         assert_eq!(parse(&args("--render a.png --help")), Ok(Mode::Help));
         let line = "--size 30x20 --render a.png --at -0.7,0.1 --across 1e-5 \
                     --julia -0.8,0.156 --steps 50 --palette ember";
+        let touring = Place {
+            tour: Some(super::Tour::Window),
+            ..whole
+        };
+        assert_eq!(parse(&args("--tour window")), Ok(Mode::Window(touring)));
         let Ok(Mode::Render(picture)) = parse(&args(line)) else {
             panic!("refused");
         };
@@ -481,10 +589,35 @@ mod tests {
             "--render a.png --across -1",
             "--render a.png --steps 0",
             "--render a.png --palette mud",
+            "--tour",
+            "--tour moon",
+            "--tour screen --render a.png",
             "a.png",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_window_follows_the_wish_and_the_wish_follows_the_person() {
+        use super::window::{Screen, Step};
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let after = |seconds: f32| start + Duration::from_secs_f32(seconds);
+        let mut screen = Screen::default();
+        assert_eq!(screen.follow(false, false, start), Step::None);
+        // Asked for once, then left to the system's animation.
+        assert_eq!(screen.follow(true, false, start), Step::Ask(true));
+        assert_eq!(screen.follow(true, false, after(0.5)), Step::None);
+        assert_eq!(screen.follow(true, true, after(0.8)), Step::None);
+        // The person leaves with the window's own button, long after.
+        assert_eq!(screen.follow(true, false, after(0.9)), Step::Accept(false));
+        assert_eq!(screen.follow(false, false, after(1.0)), Step::None);
+        // A system that refuses is believed after a while.
+        assert_eq!(screen.follow(true, false, after(2.0)), Step::Ask(true));
+        let late = after(2.0) + Screen::PATIENCE;
+        assert_eq!(screen.follow(true, false, late), Step::Accept(false));
     }
 
     #[test]

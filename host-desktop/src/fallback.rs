@@ -355,6 +355,13 @@ pub fn app_data_dir(app_id: &str) -> Result<String, String> {
 
 pub fn set_text_cursor_active(_active: bool) {}
 pub fn set_resize_cursor_active(_cursor: Option<bool>) {}
+/// This host has no full screen.
+pub fn set_fullscreen(_on: bool) {}
+pub fn is_fullscreen() -> bool {
+    false
+}
+/// There is no pointer to hide.
+pub fn hide_pointer_until_moved() {}
 
 pub fn read_clipboard_text() -> Result<Option<String>, String> {
     Ok(None)

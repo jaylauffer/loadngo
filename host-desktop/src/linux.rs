@@ -37,7 +37,7 @@ use winit::platform::x11::WindowAttributesExtX11;
 use winit::raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
 };
-use winit::window::{CursorIcon, Icon, Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowAttributes, WindowId};
 
 use crate::linux_gamepad::GamepadTracker;
 use crate::proactor_driver::HostProactor;
@@ -127,6 +127,13 @@ struct HostSharedState {
     simulate_mouse_with_touch: bool,
     cursor_visible: bool,
     resize_cursor: Option<bool>,
+    /// A full-screen change the app asked for, until the event loop, which
+    /// owns the window, makes it.
+    fullscreen_asked: Option<bool>,
+    fullscreen: bool,
+    /// The same for hiding the pointer, and whether it is hidden.
+    pointer_hide_asked: bool,
+    pointer_hidden: bool,
     clear_color: UiColor,
     commands: Vec<FrameCommand>,
     image_registry: ImageRegistry,
@@ -300,6 +307,10 @@ impl Default for HostSharedState {
             simulate_mouse_with_touch: false,
             cursor_visible: true,
             resize_cursor: None,
+            fullscreen_asked: None,
+            fullscreen: false,
+            pointer_hide_asked: false,
+            pointer_hidden: false,
             clear_color: UiColor::rgba(0, 0, 0, 0xff),
             commands: Vec::new(),
             image_registry: ImageRegistry::new(),
@@ -770,6 +781,23 @@ pub fn set_text_cursor_active(active: bool) {
     state.pending_redraw = true;
 }
 
+/// Makes the window cover its screen with no frame, or takes it back. The
+/// window system makes the change, so [`is_fullscreen`] and the surface's
+/// size follow over the next frames.
+pub fn set_fullscreen(on: bool) {
+    lock_state().fullscreen_asked = Some(on);
+}
+
+/// Whether the window covers its screen now.
+pub fn is_fullscreen() -> bool {
+    lock_state().fullscreen
+}
+
+/// Hides the pointer until it next moves.
+pub fn hide_pointer_until_moved() {
+    lock_state().pointer_hide_asked = true;
+}
+
 pub fn set_resize_cursor_active(cursor: Option<bool>) {
     let mut state = lock_state();
     state.resize_cursor = cursor;
@@ -1145,6 +1173,27 @@ impl LinuxApp {
         self.window = None;
     }
 
+    /// Makes the window changes the app asked for since the last time.
+    fn apply_window_requests(&self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        let (fullscreen, hide_pointer) = {
+            let mut state = lock_state();
+            let hide = std::mem::take(&mut state.pointer_hide_asked);
+            state.pointer_hidden |= hide;
+            (state.fullscreen_asked.take(), hide)
+        };
+        if let Some(on) = fullscreen {
+            window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+        }
+        if hide_pointer {
+            window.set_cursor_visible(false);
+        }
+        let now = window.fullscreen().is_some();
+        lock_state().fullscreen = now;
+    }
+
     fn request_redraw_if_needed(&self) {
         if let Some(window) = &self.window {
             let state = lock_state();
@@ -1359,8 +1408,12 @@ impl ApplicationHandler<LinuxUserEvent> for LinuxApp {
                 state.pending_input.mouse_x = position.x as f32;
                 state.pending_input.mouse_y = position.y as f32;
                 let resize_cursor = state.resize_cursor;
+                let was_hidden = std::mem::take(&mut state.pointer_hidden);
                 drop(state);
                 if let Some(window) = &self.window {
+                    if was_hidden {
+                        window.set_cursor_visible(true);
+                    }
                     window.set_cursor(match resize_cursor {
                         Some(true) => CursorIcon::ColResize,
                         Some(false) => CursorIcon::RowResize,
@@ -1472,6 +1525,7 @@ impl ApplicationHandler<LinuxUserEvent> for LinuxApp {
                 return;
             }
         }
+        self.apply_window_requests();
         self.request_redraw_if_needed();
         // Block until the next deferred deadline (a pending frame timer)
         // instead of busy-polling; a real event, user event (e.g. an

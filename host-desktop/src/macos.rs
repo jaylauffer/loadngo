@@ -502,6 +502,8 @@ const NS_WINDOW_STYLE_MASK_TITLED: u64 = 1 << 0;
 const NS_WINDOW_STYLE_MASK_CLOSABLE: u64 = 1 << 1;
 const NS_WINDOW_STYLE_MASK_MINIATURIZABLE: u64 = 1 << 2;
 const NS_WINDOW_STYLE_MASK_RESIZABLE: u64 = 1 << 3;
+const NS_WINDOW_STYLE_MASK_FULL_SCREEN: u64 = 1 << 14;
+const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_PRIMARY: usize = 1 << 7;
 const NS_BACKING_STORE_BUFFERED: u64 = 2;
 const NSEVENT_MASK_ANY: usize = usize::MAX;
 const NSEVENT_TYPE_LEFT_MOUSE_DOWN: u64 = 1;
@@ -913,6 +915,52 @@ pub fn set_text_cursor_active(active: bool) {
             update_window_cursor(&state.window);
         }
     });
+}
+
+/// Puts the window in the system's full screen, a space of its own with no
+/// title bar or menu bar, or takes it out. AppKit animates the change, so
+/// [`is_fullscreen`] and the surface's size follow over the next frames.
+pub fn set_fullscreen(on: bool) {
+    if is_fullscreen() == on {
+        return;
+    }
+    // Messaged outside the state's borrow: AppKit may lay the window out,
+    // and call back into the host, before this returns.
+    let window = APP_STATE.with(|state| {
+        let state = state.borrow();
+        state.as_ref().map(|state| state.window.clone())
+    });
+    if let Some(window) = window {
+        // SAFETY: plain AppKit messages to the live window, on the main
+        // thread that created it.
+        unsafe {
+            let behavior: usize = msg_send![&*window, collectionBehavior];
+            let _: () = msg_send![
+                &*window,
+                setCollectionBehavior: behavior | NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_PRIMARY
+            ];
+            let _: () = msg_send![&*window, toggleFullScreen: std::ptr::null_mut::<AnyObject>()];
+        }
+    }
+}
+
+/// Whether the window is in full screen now, however it got there.
+pub fn is_fullscreen() -> bool {
+    APP_STATE.with(|state| {
+        state.borrow().as_ref().is_some_and(|state| {
+            // SAFETY: a plain AppKit getter on the live window.
+            let style: u64 = unsafe { msg_send![&*state.window, styleMask] };
+            style & NS_WINDOW_STYLE_MASK_FULL_SCREEN != 0
+        })
+    })
+}
+
+/// Hides the pointer until it next moves.
+pub fn hide_pointer_until_moved() {
+    // SAFETY: a plain AppKit class message on the main thread.
+    unsafe {
+        let _: () = msg_send![class!(NSCursor), setHiddenUntilMouseMoves: true];
+    }
 }
 
 pub fn set_resize_cursor_active(cursor: Option<bool>) {

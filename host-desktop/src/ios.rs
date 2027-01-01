@@ -975,6 +975,13 @@ pub fn asset_exists(path: &str) -> bool {
 
 pub fn set_text_cursor_active(_active: bool) {}
 pub fn set_resize_cursor_active(_cursor: Option<bool>) {}
+/// An app on iOS always covers the screen.
+pub fn set_fullscreen(_on: bool) {}
+pub fn is_fullscreen() -> bool {
+    true
+}
+/// There is no pointer to hide.
+pub fn hide_pointer_until_moved() {}
 
 pub fn read_clipboard_text() -> Result<Option<String>, String> {
     Ok(None)

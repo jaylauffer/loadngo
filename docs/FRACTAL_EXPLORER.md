@@ -23,8 +23,27 @@ in the Launcher, under loadngo.
   click on the big picture opens that point's Julia set. There the small
   picture is the Mandelbrot set with the point marked, and a click on it, or
   Escape, returns to the view that was left.
-- The bar has the whole set, the colours and the step limit, and says where
-  the view is.
+- The bar has the whole set, the colours, the step limit, the tour and full
+  screen (`F`), and says where the view is.
+
+## The tour
+
+`T`, the Tour button, or `--tour screen` (Jay, 2027-01-02: "like a full screen
+mode where it cycles through the various Mandlebrots"). It fills the screen and
+makes one long zoom after another, seven into the Mandelbrot set and two into
+Julia sets, stays five seconds at the end of each, and starts over after the
+last. The bar and the pointer go away after two and a half seconds without a
+movement.
+
+- Right and Left: the next place, the one before. Space: pause.
+- A click, the wheel or Enter: stop right there and explore, with the same
+  picture under the pointer.
+- Escape: leave, back to the view and the window there were before.
+
+The places are the list in `src/explorer/tour.rs`. A test draws where each one
+ends and fails if it is mostly black or has nothing in it. Look at the way
+there as well before adding one, with `--render` at a few values of `--across`:
+many zooms pass through long stretches of black.
 
 ## How it works
 
@@ -46,6 +65,24 @@ starts a new layer of tiles and cancels the old layer's, which stop within
 eight rows; the old layer stays underneath, stretched, until the new one
 covers the window. Previews and the small picture are never cancelled, only
 asked for again afterwards, so a long zoom keeps showing something new.
+
+**The tour computes no frames.** Each doubling of the zoom is one layer of
+tiles around the destination, at four samples per point. The camera shows a
+layer from there until it is stretched to twice its size, one sample per
+point, and over the second half the next layer fades in on top. Two layers are
+computed ahead, and during a stay the first two of the next zoom. The camera
+slows down before a layer that is not finished and waits there, so a slow or
+warm machine gives a slower tour and never a hole. Frames are asked for only
+while something moves (`FrameDemand::After`); during a stay, a pause, or
+while the window does not have the keyboard, nothing is asked for and the tour
+waits.
+
+**Full screen** is the host's: `set_fullscreen`, `is_fullscreen` and
+`hide_pointer_until_moved` in `loadngo-host-desktop`, for any app. On macOS it
+is the system's own full screen; on Linux and Windows a borderless window over
+the screen. The system makes the change in its own time and a person can undo
+it with the window's own button, so the explorer compares what it wants with
+what the window is every frame (`Screen` in `src/main.rs`).
 
 **Storage is reused.** Job buffers come from a pool of five. Tiles are drawn
 by a set of texture keys that are recycled, because no host can unregister a
@@ -84,7 +121,15 @@ These include starting the app and its window, and are read from `ps` every
 About 126 MB resident. Eight points side by side against one, on one thread:
 the third view at 1180x756, 8.3 s to 1.6 s.
 
+The tour in full screen at 1920x1080: 28% of one core over the first zoom,
+about 55% around a change of place, no CPU time in 5 s of pause, 360 MB
+resident. Frame times were not measured.
+
 ## Not done
+
+- The tour's way back from full screen to a window has only its test
+  (`Screen`); the trial on the Mac ended in full screen. Full screen on Linux
+  and Windows has been compiled and linted, not seen.
 
 - Not tried by hand: dragging, scrolling and clicking are covered by tests
   with synthetic input, not by a person. Linux and Windows have only CI's
