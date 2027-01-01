@@ -1,0 +1,21 @@
+[package]
+name = "fractal-explorer"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fractal_explorer"
+path = "src/main.rs"
+
+[dependencies]
+image.workspace = true
+loadngo-host-core = { path = "../host-core" }
+loadngo-host-desktop = { path = "../host-desktop" }
+loadngo-thermal = { path = "../thermal" }
+ui-core = { path = "../ui-core" }
+
+[dev-dependencies]
+loadngo-renderer = { path = "../renderer" }
+tempfile = "3"
