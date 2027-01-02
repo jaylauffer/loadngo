@@ -160,7 +160,13 @@ drawn with the old one's bytes, and keys lost while the app was waking.
 
 On agnes (Pi 4, 2027-01-02) over Wayland at 1360x768: the first 35 seconds of
 the tour with one dissolve, 95% of frame intervals under 17 ms, about one core,
-318 MB resident, 72.5 C, never throttled.
+318 MB resident, 72.5 C, never throttled. Left running there it stood still
+after about 50 minutes: the Linux host woke the app for a finished tile before
+the tile was delivered, and the tour, waiting for nothing else, slept on. Fixed
+in the Linux and Windows hosts (`31a62315`). A trial app that lives on its
+workers' results alone stopped after one result or none on dolores before, and
+took 2,457 in 40 seconds after. The tour itself has not been left running for
+an hour since.
 
 ## Not done
 
