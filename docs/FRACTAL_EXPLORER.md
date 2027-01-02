@@ -136,14 +136,21 @@ The tour in full screen at 1920x1080: 28% of one core over the first zoom,
 about 55% around a change of place, no CPU time in 5 s of pause, 360 MB
 resident. Frame times were not measured.
 
+On dolores (Pi 5, 2027-01-02) in a hidden 1920x1080 desktop, scripted keys
+over X11: full screen, two zooms, a dissolve, a pause without CPU time, and
+Escape back to a 1180x800 window. 95% of frame intervals were under 17 ms, the
+tour used about 80% of one core and at most 606 MB resident, 57.6 C at most, never
+throttled. Over Wayland: full screen and the first zoom. The first runs there
+found two faults of the Linux host, both fixed the same day: replaced images
+drawn with the old one's bytes, and keys lost while the app was waking.
+
 ## Not done
 
-- Full screen on Linux and Windows has been built and linted, not seen. On
-  the Mac, Jay left the tour with Escape on 2027-01-02 and the window came
-  back at its own size (1180x832), using no CPU.
-
+- Full screen on Windows has been built and linted, not seen. On the Mac,
+  Jay left the tour with Escape on 2027-01-02 and the window came back at its
+  own size (1180x832), using no CPU.
 - Not tried by hand: dragging, scrolling and clicking are covered by tests
-  with synthetic input, not by a person. Linux and Windows have only CI's
+  with synthetic input, not by a person. Windows has only CI's
   build and tests; nobody has looked at the window there.
 - No touch: no pinch or finger drag, so no phone build.
 - A higher step limit starts the picture again; it could continue from each
