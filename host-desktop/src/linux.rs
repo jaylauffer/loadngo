@@ -139,7 +139,7 @@ struct HostSharedState {
     image_registry: ImageRegistry,
     textures: HashMap<String, Arc<DecodedImage>>,
     generated_texture_cache: HashMap<String, Arc<DecodedImage>>,
-    gles_upload_cache: HashMap<usize, Arc<[u8]>>,
+    gles_upload_cache: GlesUploadCache,
     pending_redraw: bool,
     last_backend_used: DesktopRenderBackendKind,
     backend_detail: String,
@@ -316,7 +316,7 @@ impl Default for HostSharedState {
             image_registry: ImageRegistry::new(),
             textures: HashMap::new(),
             generated_texture_cache: HashMap::new(),
-            gles_upload_cache: HashMap::new(),
+            gles_upload_cache: GlesUploadCache::new(),
             pending_redraw: true,
             last_backend_used: DesktopRenderBackendKind::Unavailable,
             backend_detail: "Linux host waiting for the first frame".to_string(),
@@ -1737,32 +1737,14 @@ fn present(
         let prepare_ms = prepare_started.elapsed().as_secs_f64() * 1000.0;
         let generated_cache_len = next_generated_cache.len();
         let mut next_gles_upload_cache = gles_upload_cache;
-        let mut active_gles_uploads = HashSet::with_capacity(gles_textures.len());
         {
             let mut state = lock_state();
             state.generated_texture_cache = next_generated_cache;
         }
         backend.update_surface_size(width as i32, height as i32);
         let sync_started = Instant::now();
-        backend.sync_image_resources(gles_textures.iter().map(|(key, image)| {
-            let identity = Arc::as_ptr(image) as usize;
-            active_gles_uploads.insert(identity);
-            let rgba8 = next_gles_upload_cache
-                .entry(identity)
-                .or_insert_with(|| Arc::from(image.rgba8.clone()))
-                .clone();
-            (
-                key.clone(),
-                loadngo_gfx_gles::GlesImageResource {
-                    width: image.width as i32,
-                    height: image.height as i32,
-                    rgba8,
-                    identity,
-                },
-            )
-        }));
+        backend.sync_image_resources(gles_uploads(&gles_textures, &mut next_gles_upload_cache));
         let sync_ms = sync_started.elapsed().as_secs_f64() * 1000.0;
-        next_gles_upload_cache.retain(|identity, _| active_gles_uploads.contains(identity));
         {
             let mut state = lock_state();
             state.gles_upload_cache = next_gles_upload_cache;
@@ -1842,6 +1824,40 @@ fn present(
 }
 
 type TextureCache = HashMap<String, Arc<DecodedImage>>;
+
+/// The bytes handed to GLES for each image, by the image's address, with the
+/// image itself: as long as an entry is here its address cannot pass to
+/// another image, which would then be taken for this one.
+type GlesUploadCache = HashMap<usize, (Arc<DecodedImage>, Arc<[u8]>)>;
+
+/// What GLES needs of `textures`. Leaves only those in `cache`.
+fn gles_uploads(
+    textures: &TextureCache,
+    cache: &mut GlesUploadCache,
+) -> Vec<(String, loadngo_gfx_gles::GlesImageResource)> {
+    let mut active = HashSet::with_capacity(textures.len());
+    let uploads = textures
+        .iter()
+        .map(|(key, image)| {
+            let identity = Arc::as_ptr(image) as usize;
+            active.insert(identity);
+            let (_, rgba8) = cache
+                .entry(identity)
+                .or_insert_with(|| (Arc::clone(image), Arc::from(image.rgba8.as_slice())));
+            (
+                key.clone(),
+                loadngo_gfx_gles::GlesImageResource {
+                    width: image.width as i32,
+                    height: image.height as i32,
+                    rgba8: Arc::clone(rgba8),
+                    identity,
+                },
+            )
+        })
+        .collect();
+    cache.retain(|identity, _| active.contains(identity));
+    uploads
+}
 
 fn prepare_gles_frame(
     commands: &[FrameCommand],
@@ -2182,6 +2198,28 @@ pub fn set_menu_bar(_menu_bar: &ui_core::MenuBar) -> bool {
 mod tests {
     use super::*;
     use loadngo_renderer::{FrameCommand, TextDirection, TextRequest, TextScript};
+
+    #[test]
+    fn a_replaced_image_is_never_taken_for_the_one_before() {
+        let mut textures = TextureCache::new();
+        let mut cache = GlesUploadCache::new();
+        let mut before = None;
+        for round in 0..64_u8 {
+            // Each image takes the last one's place under the same key, in
+            // storage the allocator likes to hand out again at once.
+            let side = if round % 2 == 0 { 2 } else { 4 };
+            textures.remove("tile");
+            let image = DecodedImage::new(side, side, vec![round; (side * side * 4) as usize]);
+            textures.insert("tile".to_string(), Arc::new(image));
+            let uploads = gles_uploads(&textures, &mut cache);
+            let (_, upload) = &uploads[0];
+            assert_eq!(upload.rgba8.len(), (side * side * 4) as usize);
+            assert!(upload.rgba8.iter().all(|byte| *byte == round), "{round}");
+            assert_ne!(Some(upload.identity), before, "the change goes unseen");
+            before = Some(upload.identity);
+            assert_eq!(cache.len(), 1);
+        }
+    }
 
     fn sample_text_request() -> TextRequest {
         TextRequest {
