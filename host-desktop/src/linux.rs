@@ -149,6 +149,8 @@ struct HostSharedState {
     /// runtime has no timer to advance the frame clock, so input has to do
     /// it -- but only then. See `wake_if_idle`.
     idle_frame_pending: bool,
+    /// Set by `wake_host`, from any thread; `dispatch_ready` answers it.
+    wake_requested: bool,
     gamepads: GamepadTracker,
 }
 
@@ -323,6 +325,7 @@ impl Default for HostSharedState {
             event_proxy: None,
             next_frame_wakers: Vec::new(),
             idle_frame_pending: false,
+            wake_requested: false,
             gamepads: GamepadTracker::new(),
         }
     }
@@ -408,7 +411,7 @@ pub fn wake_host() {
     if !state.running {
         return;
     }
-    advance_frame_clock(&mut state, "wake_host");
+    state.wake_requested = true;
     let proxy = state.event_proxy.clone();
     drop(state);
     if let Some(proxy) = proxy {
@@ -1515,7 +1518,7 @@ impl ApplicationHandler<LinuxUserEvent> for LinuxApp {
         // actually fires a `FrameDemand::After` timer and wakes the future
         // waiting on it) before giving the async runtime a chance to make
         // progress from that wake-up.
-        proactor().drain_ready();
+        dispatch_ready(&shared().state, || proactor().drain_ready());
         self.pool.run_until_stalled();
         {
             let state = lock_state();
@@ -1540,6 +1543,26 @@ impl ApplicationHandler<LinuxUserEvent> for LinuxApp {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: LinuxUserEvent) {
         self.request_redraw_if_needed();
+    }
+}
+
+/// Dispatches what is ready with `drain`, then gives the app a frame if a
+/// wake was asked for, in which it finds what was dispatched.
+///
+/// The order matters. A worker queues its result and then asks for the wake,
+/// while this thread may be anywhere, in the app's own frame too. When the
+/// wake itself moved the frame clock, a frame under way or about to run used
+/// it up before the result was dispatched, and the app went idle with the
+/// result waiting (a fractal tour stood still on a Pi, 2027-01-02). Here the
+/// request is read before the drain, so the drain is sure to carry its work;
+/// one that comes later is answered on the turn its own event brings.
+fn dispatch_ready(state: &Mutex<HostSharedState>, drain: impl FnOnce()) {
+    let lock = || state.lock().expect("linux host state poisoned");
+    let wake_requested = std::mem::take(&mut lock().wake_requested);
+    drain();
+    let mut state = lock();
+    if wake_requested && state.running {
+        advance_frame_clock(&mut state, "wake_host");
     }
 }
 
@@ -2195,6 +2218,24 @@ pub fn set_menu_bar(_menu_bar: &ui_core::MenuBar) -> bool {
 mod tests {
     use super::*;
     use loadngo_renderer::{FrameCommand, TextDirection, TextRequest, TextScript};
+
+    #[test]
+    fn a_wake_gives_the_app_its_frame_after_what_came_with_it() {
+        let state = Mutex::new(HostSharedState::default());
+        let epoch = || state.lock().unwrap().frame_epoch;
+        state.lock().unwrap().wake_requested = true;
+        let before = epoch();
+        dispatch_ready(&state, || {
+            assert_eq!(epoch(), before, "the frame would miss the result");
+            // Another worker finishes now: its result may miss this drain.
+            state.lock().unwrap().wake_requested = true;
+        });
+        assert_eq!(epoch(), before + 1);
+        dispatch_ready(&state, || {});
+        assert_eq!(epoch(), before + 2, "the later request is not lost");
+        dispatch_ready(&state, || {});
+        assert_eq!(epoch(), before + 2, "one frame for each request");
+    }
 
     #[test]
     fn a_press_after_the_wake_reaches_the_app_once() {

@@ -122,6 +122,8 @@ struct HostSharedState {
     /// Wakers of `next_frame` futures parked until the next frame-epoch
     /// bump, woken in place by `advance_frame_clock`.
     next_frame_wakers: Vec<Waker>,
+    /// Set by `wake_host`, from any thread; `dispatch_ready` answers it.
+    wake_requested: bool,
     last_frame_instant: Instant,
     dpi_scale: f32,
     running: bool,
@@ -295,6 +297,7 @@ impl Default for HostSharedState {
             pending_input: PendingInput::default(),
             frame_epoch: 0,
             next_frame_wakers: Vec::new(),
+            wake_requested: false,
             last_frame_instant: Instant::now(),
             dpi_scale: 1.0,
             running: true,
@@ -622,9 +625,8 @@ fn schedule_frame_timer(delay: Duration) {
         .expect("failed to schedule Windows frame timer");
 }
 
-/// Wakes the host from outside its event loop, from any thread: advances the
-/// frame clock so a parked `next_frame` resolves, then nudges the winit loop
-/// so the executor runs. The Windows counterpart of `linux.rs::wake_host`,
+/// Wakes the host from outside its event loop, from any thread: asks for a
+/// frame and nudges the winit loop, which gives it in `dispatch_ready`. The Windows counterpart of `linux.rs::wake_host`,
 /// which background producers such as the camera preview call when they have
 /// something new to show.
 pub fn wake_host() {
@@ -635,7 +637,7 @@ pub fn wake_host() {
     if !state.running {
         return;
     }
-    advance_frame_clock(&mut state);
+    state.wake_requested = true;
     let proxy = state.event_proxy.clone();
     drop(state);
     if let Some(proxy) = proxy {
@@ -1433,7 +1435,7 @@ impl ApplicationHandler<WindowsUserEvent> for WindowsApp {
         // Dispatch proactor deferred work that is now due -- this is what
         // fires a `FrameDemand::After` timer and wakes the future parked on
         // it -- before giving the executor a chance to run.
-        proactor().drain_ready();
+        dispatch_ready(&shared().state.0, || proactor().drain_ready());
         self.pool.run_until_stalled();
         {
             let state = lock_state();
@@ -1457,6 +1459,23 @@ impl ApplicationHandler<WindowsUserEvent> for WindowsApp {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: WindowsUserEvent) {
         self.request_redraw_if_needed();
+    }
+}
+
+/// Dispatches what is ready with `drain`, then gives the app a frame if a
+/// wake was asked for, in which it finds what was dispatched.
+///
+/// The order matters, as in `linux.rs`: a worker queues its result and then
+/// asks for the wake, while this thread may be in the app's own frame. The
+/// request is read before the drain, so the drain is sure to carry its work;
+/// one that comes later is answered on the turn its own event brings.
+fn dispatch_ready(state: &Mutex<HostSharedState>, drain: impl FnOnce()) {
+    let lock = || state.lock().expect("windows host state poisoned");
+    let wake_requested = std::mem::take(&mut lock().wake_requested);
+    drain();
+    let mut state = lock();
+    if wake_requested && state.running {
+        advance_frame_clock(&mut state);
     }
 }
 
@@ -2195,6 +2214,24 @@ pub fn set_menu_bar(_menu_bar: &ui_core::MenuBar) -> bool {
 mod tests {
     use super::*;
     use loadngo_renderer::{FrameCommand, TextDirection, TextRequest, TextScript};
+
+    #[test]
+    fn a_wake_gives_the_app_its_frame_after_what_came_with_it() {
+        let state = Mutex::new(HostSharedState::default());
+        let epoch = || state.lock().unwrap().frame_epoch;
+        state.lock().unwrap().wake_requested = true;
+        let before = epoch();
+        dispatch_ready(&state, || {
+            assert_eq!(epoch(), before, "the frame would miss the result");
+            // Another worker finishes now: its result may miss this drain.
+            state.lock().unwrap().wake_requested = true;
+        });
+        assert_eq!(epoch(), before + 1);
+        dispatch_ready(&state, || {});
+        assert_eq!(epoch(), before + 2, "the later request is not lost");
+        dispatch_ready(&state, || {});
+        assert_eq!(epoch(), before + 2, "one frame for each request");
+    }
 
     fn sample_text_request() -> TextRequest {
         TextRequest {
