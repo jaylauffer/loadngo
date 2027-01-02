@@ -683,3 +683,110 @@ fn a_place_asked_for_waits_for_its_picture() {
     let pictures = bench.explorer.tour.as_ref().unwrap().pictures();
     assert_eq!(pictures.len(), 2, "one dissolving into the other");
 }
+
+/// Every word painted now.
+fn words(bench: &Bench) -> Vec<String> {
+    let mut scene = Vec::new();
+    bench.explorer.paint(false, &mut scene);
+    scene
+        .into_iter()
+        .filter_map(|op| match op {
+            PaintOp::Text { text, .. } => Some(text.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_saved_place_joins_the_tour_and_the_next_tour_starts_there() {
+    let mut bench = Bench::new();
+    bench.type_text("cc++++");
+    bench.settle();
+    let here = bench.explorer.view();
+    bench.type_text("s");
+    let written = bench.explorer.take_unwritten();
+    assert_eq!(written.len(), 1);
+    assert_eq!((written[0].re, written[0].im), (here.re, here.im));
+    assert_eq!(written[0].palette, Palette::Lagoon);
+
+    // The bar says so, asks for the frame that takes it away, and it goes.
+    let said = "Added to the tour as Place 1".to_string();
+    assert!(words(&bench).contains(&said));
+    assert!(matches!(bench.explorer.demand(), FrameDemand::IdleUntil(_)));
+    bench.explorer.advance(NOTICE_STAYS, true);
+    assert!(!words(&bench).contains(&said));
+    assert_eq!(bench.explorer.demand(), FrameDemand::idle());
+
+    // The same place again is not a second one.
+    bench.type_text("s");
+    assert!(bench.explorer.take_unwritten().is_empty());
+    assert!(words(&bench).contains(&"Already in the tour as Place 1".to_string()));
+
+    // The tour goes there first, and to exactly there.
+    bench.type_text("t");
+    bench.tour_for(3.0, 8);
+    while !bench.explorer.tour.as_ref().unwrap().has_arrived() {
+        bench.tour_for(0.5, 8);
+    }
+    let (view, _) = on_tour(&bench);
+    assert_eq!((view.re, view.im), (here.re, here.im));
+    assert!((view.scale / here.scale - 1.0).abs() < 0.02, "{view:?}");
+    bench.press(HostKey::Right);
+    bench.tour_for(3.0, 8);
+    let place = bench.explorer.tour.as_ref().unwrap().place();
+    assert!(place.starts_with("A smaller self"), "{place}");
+}
+
+#[test]
+fn a_place_on_the_way_can_be_saved_from_the_tour() {
+    let mut bench = Bench::new();
+    bench.explorer.start_tour(false);
+    bench.type_text("s");
+    assert!(
+        bench.explorer.take_unwritten().is_empty(),
+        "nothing to see yet"
+    );
+    bench.tour_for(8.0, 8);
+    bench.press(HostKey::Right);
+    bench.tour_for(8.0, 8);
+    let (view, _) = on_tour(&bench);
+    bench.type_text("s");
+    let written = bench.explorer.take_unwritten();
+    assert!(matches!(written[0].fractal, Fractal::Julia { .. }));
+    assert!((written[0].across / f64::from(SIZE.0) / view.scale - 1.0).abs() < 0.02);
+    assert!(words(&bench).contains(&"Added to the tour as Place 1".to_string()));
+    assert!(bench.explorer.is_touring(), "the tour goes on");
+
+    // It is the last stop of this tour: the one before the first.
+    bench.press(HostKey::Left);
+    bench.tour_for(3.0, 8);
+    bench.press(HostKey::Left);
+    bench.tour_for(3.0, 8);
+    let place = bench.explorer.tour.as_ref().unwrap().place();
+    assert!(place.starts_with("Place 1"), "{place}");
+}
+
+#[test]
+fn places_saved_before_come_first() {
+    let mut bench = Bench::new();
+    let place = Place {
+        fractal: Fractal::Mandelbrot,
+        re: -0.75,
+        im: 0.1,
+        // Deeper than a window this size can show.
+        across: 1e-14,
+        palette: Palette::Silver,
+        detail: 0,
+    };
+    bench
+        .explorer
+        .set_saved(vec![place, Place { re: -0.5, ..place }]);
+    bench.explorer.start_tour(false);
+    bench.tour_for(3.0, 8);
+    let on = |bench: &Bench| bench.explorer.tour.as_ref().unwrap().place();
+    assert!(on(&bench).starts_with("Place 1"));
+    bench.press(HostKey::Right);
+    bench.press(HostKey::Right);
+    bench.tour_for(3.0, 8);
+    assert!(on(&bench).starts_with("A smaller self"), "{}", on(&bench));
+}

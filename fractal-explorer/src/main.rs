@@ -29,11 +29,14 @@ Without --render it opens the window:
   C                        next colours
   [ and ]                  halve or double the step limit
   F                        full screen
+  S                        save this place: it joins the tour, and the next
+                           tour starts there
   T                        the tour: one long zoom after another, full screen
 
 On the tour:
   Right, Left              the next place, the one before
   Space                    pause
+  S                        save where it is now
   click, scroll, Enter     stop there and explore
   Escape                   leave the tour
 
@@ -306,11 +309,13 @@ fn console(error: bool) -> Box<dyn std::io::Write> {
 /// and hands out the next. With nothing left to compute, no frame is asked
 /// for.
 mod window {
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     use super::{Place, Tour};
     use fractal_explorer::explorer::{Budget, Done, Explorer, View};
     use fractal_explorer::fractal::Fractal;
+    use fractal_explorer::places;
     use loadngo_host_core::{FrameDemand, WindowDescriptor};
     use loadngo_host_desktop::Offloaded;
     use loadngo_thermal::{
@@ -429,6 +434,14 @@ mod window {
         );
     }
 
+    /// Where saved places are kept, in the app's own folder.
+    fn saved_places() -> Option<PathBuf> {
+        loadngo_host_desktop::app_data_dir("loadngo-fractal-explorer")
+            .inspect_err(|error| loadngo_host_desktop::log_error(format_args!("{error}")))
+            .ok()
+            .map(|folder| PathBuf::from(folder).join("places.txt"))
+    }
+
     async fn run(place: Place) {
         let mut explorer = Explorer::new((WIDTH as f32, HEIGHT as f32));
         explorer.set_palette(place.palette);
@@ -446,11 +459,22 @@ mod window {
                     .map_or(whole.scale, |across| across / f64::from(WIDTH)),
             });
         }
+        let saved = saved_places();
+        if let Some(path) = &saved {
+            match places::read(path) {
+                Ok(places) => explorer.set_saved(places),
+                Err(error) => loadngo_host_desktop::log_error(format_args!(
+                    "cannot read {}: {error}",
+                    path.display()
+                )),
+            }
+        }
         if let Some(tour) = place.tour {
             explorer.start_tour(tour == Tour::FullScreen);
         }
         let mut heat = Heat::new();
         let mut running: Vec<Offloaded<Done>> = Vec::new();
+        let mut writing: Option<Offloaded<std::io::Result<()>>> = None;
         let mut picture = Vec::new();
         let mut scene = Vec::new();
         let mut screen = Screen::default();
@@ -477,6 +501,19 @@ mod window {
                 explorer.restart_jobs();
             }
 
+            if let Some(written) = writing.as_mut().and_then(Offloaded::try_take) {
+                writing = None;
+                let failure = match written {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(error.to_string()),
+                    Err(failure) => Some(failure.to_string()),
+                };
+                if let Some(failure) = failure {
+                    loadngo_host_desktop::log_error(format_args!("cannot save a place: {failure}"));
+                    explorer.tell("The place could not be saved".to_string());
+                }
+            }
+
             explorer.frame(&frame.input, (frame.surface.width, frame.surface.height));
             let now = Instant::now();
             explorer.advance(now.duration_since(before).as_secs_f64(), frame.focused);
@@ -493,6 +530,21 @@ mod window {
             }
             if explorer.take_hide_pointer() {
                 loadngo_host_desktop::hide_pointer_until_moved();
+            }
+
+            // One job at a time, so that places are written in order.
+            if writing.is_none() {
+                let unwritten = explorer.take_unwritten();
+                if !unwritten.is_empty() {
+                    let path = saved.clone();
+                    writing = Some(loadngo_host_desktop::offload(move || {
+                        let path =
+                            path.ok_or_else(|| std::io::Error::other("no folder to save in"))?;
+                        unwritten
+                            .into_iter()
+                            .try_for_each(|place| places::add(&path, place))
+                    }));
+                }
             }
 
             let unfinished = !explorer.settled(Budget::FULL);

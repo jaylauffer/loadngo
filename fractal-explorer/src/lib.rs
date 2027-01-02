@@ -4,3 +4,4 @@
 pub mod explorer;
 pub mod fractal;
 pub mod palette;
+pub mod places;

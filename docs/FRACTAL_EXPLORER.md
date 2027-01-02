@@ -40,7 +40,16 @@ movement.
   picture under the pointer.
 - Escape: leave, back to the view and the window there were before.
 
-The places are the list in `src/explorer/tour.rs`. A test draws where each one
+**`S` saves a place** (Jay, 2027-01-02): what is on screen, in the explorer or
+on the way in the tour, joins the tour as "Place 1", "Place 2" and so on. The
+next tour starts there, and after a restart with the first saved place; the
+built-in ones follow. They are kept in `places.txt` in the app's own folder
+(on macOS `~/Library/Application Support/loadngo-fractal-explorer`, on Linux
+`~/.local/share/loadngo-fractal-explorer`), a line each in the words of the
+command line. Saving only adds a line; to take a place out, delete its line.
+A worker writes the file, and the bar says so if it could not.
+
+The built-in places are the list in `src/explorer/tour.rs`. A test draws where each one
 ends and fails if it is mostly black or has nothing in it. Look at the way
 there as well before adding one, with `--render` at a few values of `--across`:
 many zooms pass through long stretches of black.

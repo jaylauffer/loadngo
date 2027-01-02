@@ -20,9 +20,10 @@ use ui_core::{
 
 use crate::fractal::{Block, Fractal};
 use crate::palette::Palette;
+use crate::places::Place;
 
 mod tour;
-use tour::Tour;
+use tour::{Stop, Tour};
 
 /// A tile's side, in points.
 const TILE: f64 = 128.0;
@@ -42,6 +43,9 @@ const INSET_MARGIN: f32 = 16.0;
 /// A press that moves less than this is a click, not a drag.
 const CLICK_SLOP: f32 = 4.0;
 const DETAIL: std::ops::RangeInclusive<i32> = -2..=4;
+
+/// Seconds a word about something just done stays in the bar.
+const NOTICE_STAYS: f64 = 3.0;
 
 const PREVIEW_KEY: &str = "fractal-preview";
 const INSET_KEY: &str = "fractal-inset";
@@ -70,6 +74,40 @@ struct Subject {
     fractal: Fractal,
     steps: u32,
     palette: Palette,
+}
+
+/// Something on screen for a while.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Moment {
+    left: f64,
+    /// Begun since time last passed: what passes next went by before it.
+    fresh: bool,
+}
+
+impl Moment {
+    const fn of(seconds: f64) -> Self {
+        Self {
+            left: seconds,
+            fresh: true,
+        }
+    }
+
+    fn is_on(self) -> bool {
+        self.left > 0.0
+    }
+
+    fn left(self) -> f64 {
+        self.left
+    }
+
+    /// Lets `seconds` pass. Returns whether that ended it.
+    fn pass(&mut self, seconds: f64) -> bool {
+        if std::mem::take(&mut self.fresh) || !self.is_on() {
+            return false;
+        }
+        self.left = (self.left - seconds).max(0.0);
+        !self.is_on()
+    }
 }
 
 /// How much work the machine should be given now.
@@ -227,6 +265,10 @@ pub struct Explorer {
     tour: Option<Tour>,
     /// Where the next tour starts: after the last place the one before saw.
     next_stop: usize,
+    /// The places a person has added, and those not yet written down.
+    saved: Vec<Place>,
+    unwritten: Vec<Place>,
+    notice: Option<(String, Moment)>,
     full_screen: bool,
     hide_pointer: bool,
 
@@ -268,6 +310,9 @@ impl Explorer {
             held: None,
             tour: None,
             next_stop: 0,
+            saved: Vec::new(),
+            unwritten: Vec::new(),
+            notice: None,
             full_screen: false,
             hide_pointer: false,
             running: Vec::new(),
@@ -398,6 +443,7 @@ impl Explorer {
                 ']' => self.act(Action::MoreDetail),
                 'c' | 'C' => self.act(Action::Palette),
                 'f' | 'F' => self.act(Action::FullScreen),
+                's' | 'S' => self.save_place(),
                 't' | 'T' => self.act(Action::Tour),
                 _ => {}
             }
@@ -438,7 +484,79 @@ impl Explorer {
         let takes_screen = full_screen && !self.full_screen;
         self.full_screen |= full_screen;
         self.press = None;
-        self.tour = Some(Tour::new(self.next_stop, self.size, takes_screen));
+        let mut route = tour::route();
+        route.extend((0..self.saved.len()).map(|at| self.saved_stop(at)));
+        self.tour = Some(Tour::new(route, self.next_stop, self.size, takes_screen));
+    }
+
+    /// The places saved before. The next tour starts with them.
+    pub fn set_saved(&mut self, places: Vec<Place>) {
+        if !places.is_empty() {
+            self.next_stop = tour::route().len();
+        }
+        self.saved = places;
+    }
+
+    fn saved_stop(&self, at: usize) -> Stop {
+        let place = self.saved[at];
+        Stop {
+            name: format!("Place {}", at + 1),
+            fractal: place.fractal,
+            re: place.re,
+            im: place.im,
+            across: place.across,
+            palette: place.palette,
+            detail: place.detail,
+        }
+    }
+
+    /// Adds what is on screen to the tour. Without a tour under way, the
+    /// next one starts there.
+    fn save_place(&mut self) {
+        let here = match &self.tour {
+            Some(tour) if !tour.shows_picture() => return,
+            Some(tour) => tour.here(self.size.0),
+            None => Place {
+                fractal: self.fractal,
+                re: self.view.re,
+                im: self.view.im,
+                across: self.view.scale * f64::from(self.size.0),
+                palette: self.palette,
+                detail: self.detail,
+            },
+        };
+        let known = self.saved.iter().position(|place| *place == here);
+        let at = known.unwrap_or(self.saved.len());
+        if known.is_none() {
+            self.saved.push(here);
+            self.unwritten.push(here);
+            let stop = self.saved_stop(at);
+            if let Some(tour) = &mut self.tour {
+                tour.add(stop);
+            }
+        }
+        if self.tour.is_none() {
+            self.next_stop = tour::route().len() + at;
+        }
+        let word = if known.is_some() {
+            "Already in"
+        } else {
+            "Added to"
+        };
+        self.tell(format!("{word} the tour as Place {}", at + 1));
+    }
+
+    /// The places saved since the last call, for the host to write down.
+    pub fn take_unwritten(&mut self) -> Vec<Place> {
+        std::mem::take(&mut self.unwritten)
+    }
+
+    /// Shows a word in the bar for a while.
+    pub fn tell(&mut self, word: String) {
+        self.notice = Some((word, Moment::of(NOTICE_STAYS)));
+        if let Some(tour) = &mut self.tour {
+            tour.show_bar();
+        }
     }
 
     fn tour_input(&mut self, input: &InputSnapshot, moved: bool) {
@@ -463,6 +581,7 @@ impl Explorer {
         }
         for typed in input.typed_text.chars() {
             match typed {
+                's' | 'S' => self.save_place(),
                 't' | 'T' => self.leave_tour(),
                 'f' | 'F' => {
                     self.leave_tour();
@@ -528,6 +647,8 @@ impl Explorer {
     /// Lets time pass: `seconds` since the last call. A tour nobody can
     /// watch waits.
     pub fn advance(&mut self, seconds: f64, watched: bool) {
+        self.notice
+            .take_if(|(_, moment)| moment.pass(seconds) || !moment.is_on());
         let Some(tour) = &mut self.tour else {
             return;
         };
@@ -561,7 +682,13 @@ impl Explorer {
 
     /// When the next frame is needed if nothing else brings one.
     pub fn demand(&self) -> FrameDemand {
-        self.tour.as_ref().map_or(FrameDemand::idle(), Tour::demand)
+        let demand = self.tour.as_ref().map_or(FrameDemand::idle(), Tour::demand);
+        match (demand, &self.notice) {
+            (FrameDemand::Idle, Some((_, moment))) => {
+                FrameDemand::idle_until(Duration::from_secs_f64(moment.left().max(0.016)))
+            }
+            _ => demand,
+        }
     }
 
     /// Whether the window should be in full screen.
@@ -1221,9 +1348,10 @@ impl Explorer {
             width: bar.width - left - 14.0,
             ..bar
         };
-        let mut words = match &self.tour {
-            Some(tour) => tour.place(),
-            None => self.place(),
+        let mut words = match (&self.notice, &self.tour) {
+            (Some((word, _)), _) => word.clone(),
+            (None, Some(tour)) => tour.place(),
+            (None, None) => self.place(),
         };
         if cooling {
             words = format!("Slowed to let the machine cool   {words}");

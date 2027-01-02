@@ -25,8 +25,9 @@ const BAR_STAYS: f64 = 2.5;
 /// jump.
 const LONGEST_STEP: f64 = 0.1;
 
+#[derive(Debug, Clone)]
 pub(super) struct Stop {
-    pub name: &'static str,
+    pub name: String,
     pub fractal: Fractal,
     pub re: f64,
     pub im: f64,
@@ -37,10 +38,10 @@ pub(super) struct Stop {
     pub detail: i32,
 }
 
-/// Where the tour goes, in order.
+/// Where the tour goes by itself, in order. Saved places come after these.
 pub(super) fn route() -> Vec<Stop> {
-    let place = |name, re, im, across, palette| Stop {
-        name,
+    let place = |name: &str, re, im, across, palette| Stop {
+        name: name.to_string(),
         fractal: Fractal::Mandelbrot,
         re,
         im,
@@ -48,10 +49,10 @@ pub(super) fn route() -> Vec<Stop> {
         palette,
         detail: 0,
     };
-    let julia = |name, c: (f64, f64), across, palette| {
+    let julia = |name: &str, c: (f64, f64), across, palette| {
         let (re, im) = spiral_centre(c);
         Stop {
-            name,
+            name: name.to_string(),
             fractal: Fractal::Julia { re: c.0, im: c.1 },
             re,
             im,
@@ -128,16 +129,16 @@ struct Journey {
 fn ends(stop: &Stop, size: (f32, f32)) -> (f64, f64) {
     let depth = |scale: f64| (TOP / scale).log2();
     let first = depth(fit(stop.fractal, size).scale * 1.15);
-    let last = depth(stop.across / f64::from(size.0.max(1.0)));
+    let last = depth((stop.across / f64::from(size.0.max(1.0))).max(DEEPEST));
     (first, last.max(first))
 }
 
 impl Journey {
     /// Takes a new window size; tiles at hand stay good.
-    fn fit_to(&mut self, size: (f32, f32), opened: bool) {
+    fn fit_to(&mut self, size: (f32, f32), opened: bool, there: &Stop) {
         if size != self.size {
             self.size = size;
-            (self.first, self.last) = ends(&route()[self.stop], size);
+            (self.first, self.last) = ends(there, size);
             self.depth = if opened {
                 self.depth.clamp(self.first, self.last)
             } else {
@@ -146,8 +147,7 @@ impl Journey {
         }
     }
 
-    fn new(stop: usize, size: (f32, f32)) -> Self {
-        let there = &route()[stop];
+    fn new(stop: usize, there: &Stop, size: (f32, f32)) -> Self {
         let (first, last) = ends(there, size);
         Self {
             size,
@@ -299,6 +299,7 @@ fn tiles_around(size: (f32, f32)) -> impl Iterator<Item = (i64, i64)> {
 }
 
 pub(super) struct Tour {
+    route: Vec<Stop>,
     /// What the current picture is dissolving in over, until it has.
     previous: Option<Journey>,
     current: Journey,
@@ -316,17 +317,19 @@ pub(super) struct Tour {
     stayed: f64,
     pub paused: bool,
     watched: bool,
-    bar: f64,
+    bar: Moment,
     /// Whether the tour put the window in full screen, and so takes it out.
     pub took_screen: bool,
 }
 
 impl Tour {
-    pub fn new(stop: usize, size: (f32, f32), took_screen: bool) -> Self {
-        let stop = stop % route().len();
+    /// Sets out from the stop at `stop` along `route`, which has at least one.
+    pub fn new(route: Vec<Stop>, stop: usize, size: (f32, f32), took_screen: bool) -> Self {
+        let stop = stop % route.len();
         Self {
             previous: None,
-            current: Journey::new(stop, size),
+            current: Journey::new(stop, &route[stop], size),
+            route,
             coming: None,
             next: stop,
             mix: 0.0,
@@ -336,22 +339,22 @@ impl Tour {
             stayed: 0.0,
             paused: false,
             watched: true,
-            bar: BAR_STAYS,
+            bar: Moment::of(BAR_STAYS),
             took_screen,
         }
     }
 
     /// The stop a later tour should start from.
     pub fn stop_after(&self) -> usize {
-        (self.current.stop + usize::from(self.opened)) % route().len()
+        (self.current.stop + usize::from(self.opened)) % self.route.len()
     }
 
     pub fn shows_bar(&self) -> bool {
-        self.paused || self.bar > 0.0
+        self.paused || self.bar.is_on()
     }
 
     pub fn show_bar(&mut self) {
-        self.bar = BAR_STAYS;
+        self.bar = Moment::of(BAR_STAYS);
     }
 
     /// Whether there is a picture of the tour's own to look at.
@@ -371,7 +374,7 @@ impl Tour {
         } else {
             self.current.stop
         };
-        self.next = (from as isize + steps).rem_euclid(route().len() as isize) as usize;
+        self.next = (from as isize + steps).rem_euclid(self.route.len() as isize) as usize;
         self.leaving = true;
         self.paused = false;
     }
@@ -379,10 +382,10 @@ impl Tour {
     /// Which stop this is, and how far in; or which one is on its way.
     pub fn place(&self) -> String {
         if self.leaving {
-            return route()[self.next].name.to_string();
+            return self.route[self.next].name.clone();
         }
         let times = (self.current.depth - self.current.first).exp2();
-        let name = route()[self.current.stop].name;
+        let name = &self.route[self.current.stop].name;
         format!("{name}   {}", magnification(times))
     }
 
@@ -399,9 +402,7 @@ impl Tour {
     /// Moves everything on by `seconds`. Returns whether the picture from
     /// before the tour has just gone, and whether the bar has.
     pub fn advance(&mut self, seconds: f64, watched: bool) -> (bool, bool) {
-        let bar_was = self.bar;
-        self.bar = (self.bar - seconds).max(0.0);
-        let bar_gone = bar_was > 0.0 && self.bar == 0.0 && !self.paused;
+        let bar_gone = self.bar.pass(seconds) && !self.paused;
         let was_watched = std::mem::replace(&mut self.watched, watched);
         if self.paused || !watched || !was_watched {
             return (false, bar_gone);
@@ -429,7 +430,7 @@ impl Tour {
         if self.current.arrived() && self.mix == 1.0 {
             self.stayed += seconds;
             if !self.leaving {
-                self.next = (self.current.stop + 1) % route().len();
+                self.next = (self.current.stop + 1) % self.route.len();
                 self.leaving = self.stayed >= STAY;
             }
         }
@@ -445,7 +446,7 @@ impl Tour {
         };
         if !self.opened && self.leaving {
             // Nothing of the first place has been seen: go to the other.
-            let next = Journey::new(self.next, size);
+            let next = Journey::new(self.next, &self.route[self.next], size);
             drop_journey(Some(std::mem::replace(&mut self.current, next)));
             self.leaving = false;
         }
@@ -460,19 +461,20 @@ impl Tour {
                 drop_journey(self.coming.take());
             }
             if wanted && self.coming.is_none() {
-                self.coming = Some(Journey::new(self.next, size));
+                self.coming = Some(Journey::new(self.next, &self.route[self.next], size));
             }
         }
         // No more than two zooms are kept at a time, two layers each.
         let alone = self.previous.is_none() && self.coming.is_none();
-        self.current.fit_to(size, self.opened);
+        let there = &self.route[self.current.stop];
+        self.current.fit_to(size, self.opened, there);
         let ahead = if alone { 2 } else { 1 };
         passed.extend(self.current.keep_layers(ahead, size, made));
         if let Some(previous) = &mut self.previous {
             passed.extend(previous.keep_layers(1, size, made));
         }
         if let Some(coming) = &mut self.coming {
-            coming.fit_to(size, false);
+            coming.fit_to(size, false, &self.route[coming.stop]);
             passed.extend(coming.keep_layers(1, size, made));
         }
         passed
@@ -512,6 +514,29 @@ impl Tour {
         pictures
     }
 
+    #[cfg(test)]
+    pub fn has_arrived(&self) -> bool {
+        self.current.arrived()
+    }
+
+    /// Adds a stop at the end of the route.
+    pub fn add(&mut self, stop: Stop) {
+        self.route.push(stop);
+    }
+
+    /// Where the camera is now.
+    pub fn here(&self, width: f32) -> Place {
+        let view = self.current.view();
+        Place {
+            fractal: self.current.subject.fractal,
+            re: view.re,
+            im: view.im,
+            across: view.scale * f64::from(width),
+            palette: self.current.subject.palette,
+            detail: self.current.detail,
+        }
+    }
+
     pub fn detail(&self) -> i32 {
         self.current.detail
     }
@@ -547,8 +572,8 @@ impl Tour {
         if self.opened && self.current.arrived() && !self.leaving {
             until = STAY - self.stayed;
         }
-        if self.bar > 0.0 {
-            until = until.min(self.bar);
+        if self.bar.is_on() {
+            until = until.min(self.bar.left());
         }
         if until.is_finite() {
             FrameDemand::idle_until(Duration::from_secs_f64(until.max(0.016)))
