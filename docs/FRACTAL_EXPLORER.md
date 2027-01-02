@@ -153,6 +153,10 @@ throttled. Over Wayland: full screen and the first zoom. The first runs there
 found two faults of the Linux host, both fixed the same day: replaced images
 drawn with the old one's bytes, and keys lost while the app was waking.
 
+On agnes (Pi 4, 2027-01-02) over Wayland at 1360x768: the first 35 seconds of
+the tour with one dissolve, 95% of frame intervals under 17 ms, about one core,
+318 MB resident, 72.5 C, never throttled.
+
 ## Not done
 
 - Full screen on Windows has been built and linted, not seen. On the Mac,
