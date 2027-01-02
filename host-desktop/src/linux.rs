@@ -579,31 +579,28 @@ pub fn capture_frame() -> HostFrame {
     // Before taking the state lock: a due report does I/O.
     crate::frame_metrics::maybe_report(|line| eprintln!("{line}"));
     let mut state = lock_state();
-    // Polled here, as part of building the frame the caller is about to
-    // read, rather than when the frame is published — the same place macOS
-    // polls, and for the same reason every other transient below is cleared
-    // here. A press edge belongs to the *read*, not to the frame: a caller
-    // that reads twice must not see the same edge twice (that live-locked
-    // sng-roguelite's achievements screen), and a caller that misses a
-    // published frame must not lose a button press it never saw.
-    state.latest_frame.input.gamepads = state.gamepads.poll();
-    let frame = state.latest_frame.clone();
+    read_frame(&mut state)
+}
+
+/// The published frame, with the input that has arrived by now.
+///
+/// A press edge belongs to the *read*. A caller that reads twice must not see
+/// the same edge twice (that live-locked sng-roguelite's achievements
+/// screen), so reading clears the edges; and a caller must not lose one it
+/// never saw, so what is cleared is exactly what is handed over. Handing
+/// over the input as it was when the frame was published lost presses: any
+/// event can wake an idle app, and a key that arrives between that and the
+/// read is not in the published frame.
+fn read_frame(state: &mut HostSharedState) -> HostFrame {
+    let mut input = state.pending_input.snapshot();
     state.pending_input.clear_transient();
-    state.latest_frame.input.mouse_wheel_x = 0.0;
-    state.latest_frame.input.mouse_wheel_y = 0.0;
-    state.latest_frame.input.mouse_pressed = false;
-    state.latest_frame.input.mouse_released = false;
-    state.latest_frame.input.escape_pressed = false;
-    state.latest_frame.input.space_pressed = false;
-    state.latest_frame.input.f3_pressed = false;
-    state.latest_frame.input.r_pressed = false;
-    state.latest_frame.input.up_pressed = false;
-    state.latest_frame.input.down_pressed = false;
-    state.latest_frame.input.key_events.clear();
-    state.latest_frame.input.typed_text.clear();
-    state.latest_frame.input.control_text.clear();
-    state.latest_frame.input.dropped_files.clear();
-    frame
+    // Polled for the same reason here rather than when a frame is published,
+    // the same place macOS polls.
+    input.gamepads = state.gamepads.poll();
+    HostFrame {
+        input,
+        ..state.latest_frame.clone()
+    }
 }
 
 pub async fn next_frame(demand: FrameDemand) {
@@ -2198,6 +2195,30 @@ pub fn set_menu_bar(_menu_bar: &ui_core::MenuBar) -> bool {
 mod tests {
     use super::*;
     use loadngo_renderer::{FrameCommand, TextDirection, TextRequest, TextScript};
+
+    #[test]
+    fn a_press_after_the_wake_reaches_the_app_once() {
+        let mut state = HostSharedState::default();
+        // Something else wakes an idle app; the key comes before it reads.
+        advance_frame_clock(&mut state, "test");
+        state.pending_input.typed_text.push('t');
+        state.pending_input.space_pressed = true;
+        state.pending_input.space_down = true;
+        state.pending_input.mouse_pressed = true;
+        let input = read_frame(&mut state).input;
+        assert_eq!(input.typed_text, "t");
+        assert!(input.space_pressed && input.space_down && input.mouse_pressed);
+
+        // Neither another read nor the next frame brings the edges again.
+        let again = read_frame(&mut state).input;
+        advance_frame_clock(&mut state, "test");
+        let next = read_frame(&mut state).input;
+        for input in [again, next] {
+            assert!(input.typed_text.is_empty());
+            assert!(!input.space_pressed && !input.mouse_pressed);
+            assert!(input.space_down, "held is not an edge");
+        }
+    }
 
     #[test]
     fn a_replaced_image_is_never_taken_for_the_one_before() {
