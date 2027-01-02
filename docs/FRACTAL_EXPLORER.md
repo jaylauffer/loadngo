@@ -46,8 +46,13 @@ next tour starts there, and after a restart with the first saved place; the
 built-in ones follow. They are kept in `places.txt` in the app's own folder
 (on macOS `~/Library/Application Support/loadngo-fractal-explorer`, on Linux
 `~/.local/share/loadngo-fractal-explorer`), a line each in the words of the
-command line. Saving only adds a line; to take a place out, delete its line.
-A worker writes the file, and the bar says so if it could not.
+command line. A worker writes the file, and the bar says so if it could not.
+
+**Delete, or Backspace, takes a saved place out** (Jay, 2027-01-02): on the
+tour the one on screen, and the tour goes on to the next; in the explorer the
+one it is at. The built-in places stay. The file keeps the line with a `#`
+before it; without the `#` the place is back at the next start. The places
+after it move up a number.
 
 The built-in places are the list in `src/explorer/tour.rs`. A test draws where each one
 ends and fails if it is mostly black or has nothing in it. Look at the way

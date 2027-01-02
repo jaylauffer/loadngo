@@ -13,6 +13,7 @@ path = "src/main.rs"
 image.workspace = true
 loadngo-host-core = { path = "../host-core" }
 loadngo-host-desktop = { path = "../host-desktop" }
+loadngo-persistence = { path = "../persistence" }
 loadngo-thermal = { path = "../thermal" }
 ui-core = { path = "../ui-core" }
 

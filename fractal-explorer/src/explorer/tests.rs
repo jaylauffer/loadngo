@@ -684,6 +684,17 @@ fn a_place_asked_for_waits_for_its_picture() {
     assert_eq!(pictures.len(), 2, "one dissolving into the other");
 }
 
+/// The places added since the last look; nothing may have been removed.
+fn added(bench: &mut Bench) -> Vec<Place> {
+    let changes = bench.explorer.take_unwritten().into_iter();
+    changes
+        .map(|change| match change {
+            Change::Add(place) => place,
+            Change::Remove(place) => panic!("{place:?} removed"),
+        })
+        .collect()
+}
+
 /// Every word painted now.
 fn words(bench: &Bench) -> Vec<String> {
     let mut scene = Vec::new();
@@ -704,7 +715,7 @@ fn a_saved_place_joins_the_tour_and_the_next_tour_starts_there() {
     bench.settle();
     let here = bench.explorer.view();
     bench.type_text("s");
-    let written = bench.explorer.take_unwritten();
+    let written = added(&mut bench);
     assert_eq!(written.len(), 1);
     assert_eq!((written[0].re, written[0].im), (here.re, here.im));
     assert_eq!(written[0].palette, Palette::Lagoon);
@@ -751,7 +762,7 @@ fn a_place_on_the_way_can_be_saved_from_the_tour() {
     bench.tour_for(8.0, 8);
     let (view, _) = on_tour(&bench);
     bench.type_text("s");
-    let written = bench.explorer.take_unwritten();
+    let written = added(&mut bench);
     assert!(matches!(written[0].fractal, Fractal::Julia { .. }));
     assert!((written[0].across / f64::from(SIZE.0) / view.scale - 1.0).abs() < 0.02);
     assert!(words(&bench).contains(&"Added to the tour as Place 1".to_string()));
@@ -789,4 +800,92 @@ fn places_saved_before_come_first() {
     bench.press(HostKey::Right);
     bench.tour_for(3.0, 8);
     assert!(on(&bench).starts_with("A smaller self"), "{}", on(&bench));
+}
+
+/// Three places that differ in where they are.
+fn three_places() -> [Place; 3] {
+    [-0.75, -0.5, -0.25].map(|re| Place {
+        fractal: Fractal::Mandelbrot,
+        re,
+        im: 0.1,
+        across: 1.5,
+        palette: Palette::Silver,
+        detail: 0,
+    })
+}
+
+#[test]
+fn a_saved_place_is_taken_out_on_the_tour_and_the_tour_goes_on() {
+    let on = |bench: &Bench| bench.explorer.tour.as_ref().unwrap().place();
+    let mut bench = Bench::new();
+    let [first, second, third] = three_places();
+    bench.explorer.set_saved(vec![first, second, third]);
+    bench.explorer.start_tour(false);
+    bench.press(HostKey::Delete);
+    assert!(
+        bench.explorer.take_unwritten().is_empty(),
+        "nothing on screen"
+    );
+    bench.tour_for(3.0, 8);
+    bench.press(HostKey::Right);
+    bench.tour_for(3.0, 8);
+    assert!(on(&bench).starts_with("Place 2"));
+    assert_eq!(on_tour(&bench).0.re, second.re);
+
+    // Twice in a row takes one out, not its neighbour too.
+    bench.press(HostKey::Delete);
+    bench.press(HostKey::Backspace);
+    assert_eq!(bench.explorer.take_unwritten(), [Change::Remove(second)]);
+    assert!(words(&bench).contains(&"Place 2 removed from the tour".to_string()));
+    bench.tour_for(3.5, 8);
+    assert_eq!(on_tour(&bench).0.re, third.re);
+    assert!(on(&bench).starts_with("Place 2"), "{}", on(&bench));
+    bench.press(HostKey::Left);
+    bench.tour_for(3.0, 8);
+    assert_eq!(on_tour(&bench).0.re, first.re);
+
+    // On the way from one to another, it is the one on screen that goes,
+    // and the tour still gets where it was going.
+    bench.press(HostKey::Right);
+    bench.press(HostKey::Delete);
+    assert_eq!(bench.explorer.take_unwritten(), [Change::Remove(first)]);
+    bench.tour_for(3.5, 8);
+    assert_eq!(on_tour(&bench).0.re, third.re);
+
+    // The last one: on to the start of the route, where nothing can go.
+    bench.press(HostKey::Delete);
+    assert_eq!(bench.explorer.take_unwritten(), [Change::Remove(third)]);
+    bench.tour_for(3.5, 8);
+    assert!(on(&bench).starts_with("A smaller self"));
+    bench.press(HostKey::Delete);
+    assert!(bench.explorer.take_unwritten().is_empty());
+    assert!(words(&bench).contains(&"This place is built in".to_string()));
+}
+
+#[test]
+fn a_saved_place_is_taken_out_from_the_explorer() {
+    let mut bench = Bench::new();
+    bench.type_text("+++");
+    bench.press(HostKey::Delete);
+    assert!(words(&bench).contains(&"This place is not saved".to_string()));
+    bench.type_text("s");
+    let place = added(&mut bench)[0];
+    bench.press(HostKey::Backspace);
+    assert_eq!(bench.explorer.take_unwritten(), [Change::Remove(place)]);
+
+    // Saved again, and reached by the tour: at rest it is known, and a press
+    // that stops to explore there is still at the place.
+    bench.type_text("s");
+    bench.explorer.take_unwritten();
+    bench.explorer.start_tour(false);
+    bench.tour_for(3.0, 8);
+    while !bench.explorer.tour.as_ref().unwrap().has_arrived() {
+        bench.tour_for(0.5, 8);
+    }
+    bench.type_text("s");
+    assert!(bench.explorer.take_unwritten().is_empty(), "known already");
+    bench.press(HostKey::Enter);
+    assert!(!bench.explorer.is_touring());
+    bench.press(HostKey::Delete);
+    assert_eq!(bench.explorer.take_unwritten(), [Change::Remove(place)]);
 }

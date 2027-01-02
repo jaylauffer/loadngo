@@ -20,7 +20,7 @@ use ui_core::{
 
 use crate::fractal::{Block, Fractal};
 use crate::palette::Palette;
-use crate::places::Place;
+use crate::places::{Change, Place};
 
 mod tour;
 use tour::{Stop, Tour};
@@ -267,7 +267,7 @@ pub struct Explorer {
     next_stop: usize,
     /// The places a person has added, and those not yet written down.
     saved: Vec<Place>,
-    unwritten: Vec<Place>,
+    unwritten: Vec<Change>,
     notice: Option<(String, Moment)>,
     full_screen: bool,
     hide_pointer: bool,
@@ -432,6 +432,7 @@ impl Explorer {
                 HostKey::Home => self.act(Action::Home),
                 HostKey::Escape if self.fractal != Fractal::Mandelbrot => self.leave_julia(),
                 HostKey::Escape => self.full_screen = false,
+                HostKey::Delete | HostKey::Backspace => self.remove_place(),
                 _ => {}
             }
         }
@@ -484,9 +485,12 @@ impl Explorer {
         let takes_screen = full_screen && !self.full_screen;
         self.full_screen |= full_screen;
         self.press = None;
-        let mut route = tour::route();
-        route.extend((0..self.saved.len()).map(|at| self.saved_stop(at)));
-        self.tour = Some(Tour::new(route, self.next_stop, self.size, takes_screen));
+        self.tour = Some(Tour::new(
+            self.route(),
+            self.next_stop,
+            self.size,
+            takes_screen,
+        ));
     }
 
     /// The places saved before. The next tour starts with them.
@@ -495,6 +499,13 @@ impl Explorer {
             self.next_stop = tour::route().len();
         }
         self.saved = places;
+    }
+
+    /// The built-in stops, then the saved ones.
+    fn route(&self) -> Vec<Stop> {
+        let mut route = tour::route();
+        route.extend((0..self.saved.len()).map(|at| self.saved_stop(at)));
+        route
     }
 
     fn saved_stop(&self, at: usize) -> Stop {
@@ -525,11 +536,16 @@ impl Explorer {
                 detail: self.detail,
             },
         };
-        let known = self.saved.iter().position(|place| *place == here);
+        // A camera at rest is at its stop, if not to the last digit.
+        let resting = self.tour.as_ref().filter(|tour| tour.has_arrived());
+        let known = resting
+            .and_then(Tour::stop)
+            .and_then(|stop| stop.checked_sub(tour::route().len()))
+            .or_else(|| self.saved.iter().position(|place| *place == here));
         let at = known.unwrap_or(self.saved.len());
         if known.is_none() {
             self.saved.push(here);
-            self.unwritten.push(here);
+            self.unwritten.push(Change::Add(here));
             let stop = self.saved_stop(at);
             if let Some(tour) = &mut self.tour {
                 tour.add(stop);
@@ -546,8 +562,59 @@ impl Explorer {
         self.tell(format!("{word} the tour as Place {}", at + 1));
     }
 
-    /// The places saved since the last call, for the host to write down.
-    pub fn take_unwritten(&mut self) -> Vec<Place> {
+    /// Takes the saved place on screen out of the tour. A tour under way goes
+    /// on to the next.
+    fn remove_place(&mut self) {
+        let built_in = tour::route().len();
+        let at = match &self.tour {
+            Some(tour) => {
+                let Some(stop) = tour.stop() else {
+                    return;
+                };
+                let Some(at) = stop.checked_sub(built_in) else {
+                    self.tell("This place is built in".to_string());
+                    return;
+                };
+                at
+            }
+            None => {
+                let Some(at) = self.saved_on_screen() else {
+                    self.tell("This place is not saved".to_string());
+                    return;
+                };
+                at
+            }
+        };
+        let place = self.saved.remove(at);
+        self.unwritten.push(Change::Remove(place));
+        let route = self.route();
+        if let Some(tour) = &mut self.tour {
+            tour.remove_current(route);
+        } else if self.next_stop > built_in + at {
+            self.next_stop -= 1;
+        }
+        self.tell(format!("Place {} removed from the tour", at + 1));
+    }
+
+    /// The saved place the explorer is at, or as good as: a tour stopped at
+    /// its end is there but for a hair, and half the bar higher.
+    fn saved_on_screen(&self) -> Option<usize> {
+        let across = self.view.scale * f64::from(self.size.0);
+        let off = |place: &Place| {
+            let aside = (place.re - self.view.re).hypot(place.im - self.view.im) / across;
+            aside.max((place.across / across - 1.0).abs())
+        };
+        self.saved
+            .iter()
+            .enumerate()
+            .filter(|(_, place)| place.fractal == self.fractal && off(place) < 0.05)
+            .min_by(|(_, a), (_, b)| off(a).total_cmp(&off(b)))
+            .map(|(at, _)| at)
+    }
+
+    /// What was done to the saved places since the last call, for the host to
+    /// write down.
+    pub fn take_unwritten(&mut self) -> Vec<Change> {
         std::mem::take(&mut self.unwritten)
     }
 
@@ -576,6 +643,7 @@ impl Explorer {
                 HostKey::Right => tour.go(1),
                 HostKey::Left => tour.go(-1),
                 HostKey::Enter => self.explore_here(),
+                HostKey::Delete | HostKey::Backspace => self.remove_place(),
                 _ => {}
             }
         }

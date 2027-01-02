@@ -31,12 +31,14 @@ Without --render it opens the window:
   F                        full screen
   S                        save this place: it joins the tour, and the next
                            tour starts there
+  Delete                   take the saved place on screen out of the tour
   T                        the tour: one long zoom after another, full screen
 
 On the tour:
   Right, Left              the next place, the one before
   Space                    pause
   S                        save where it is now
+  Delete                   take this saved place out, and go on to the next
   click, scroll, Enter     stop there and explore
   Escape                   leave the tour
 
@@ -509,8 +511,10 @@ mod window {
                     Err(failure) => Some(failure.to_string()),
                 };
                 if let Some(failure) = failure {
-                    loadngo_host_desktop::log_error(format_args!("cannot save a place: {failure}"));
-                    explorer.tell("The place could not be saved".to_string());
+                    loadngo_host_desktop::log_error(format_args!(
+                        "cannot write the saved places: {failure}"
+                    ));
+                    explorer.tell("The change could not be saved".to_string());
                 }
             }
 
@@ -542,7 +546,7 @@ mod window {
                             path.ok_or_else(|| std::io::Error::other("no folder to save in"))?;
                         unwritten
                             .into_iter()
-                            .try_for_each(|place| places::add(&path, place))
+                            .try_for_each(|change| places::write(&path, change))
                     }));
                 }
             }

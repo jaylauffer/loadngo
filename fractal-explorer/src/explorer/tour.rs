@@ -111,6 +111,9 @@ fn spiral_centre((re, im): (f64, f64)) -> (f64, f64) {
 /// One zoom, from the whole set to a destination.
 struct Journey {
     stop: usize,
+    there: Stop,
+    /// Whether the stop has been taken out of the route since.
+    removed: bool,
     /// The window its ends were worked out for.
     size: (f32, f32),
     re: f64,
@@ -135,10 +138,10 @@ fn ends(stop: &Stop, size: (f32, f32)) -> (f64, f64) {
 
 impl Journey {
     /// Takes a new window size; tiles at hand stay good.
-    fn fit_to(&mut self, size: (f32, f32), opened: bool, there: &Stop) {
+    fn fit_to(&mut self, size: (f32, f32), opened: bool) {
         if size != self.size {
             self.size = size;
-            (self.first, self.last) = ends(there, size);
+            (self.first, self.last) = ends(&self.there, size);
             self.depth = if opened {
                 self.depth.clamp(self.first, self.last)
             } else {
@@ -150,6 +153,8 @@ impl Journey {
     fn new(stop: usize, there: &Stop, size: (f32, f32)) -> Self {
         let (first, last) = ends(there, size);
         Self {
+            there: there.clone(),
+            removed: false,
             size,
             stop,
             re: there.re,
@@ -466,15 +471,14 @@ impl Tour {
         }
         // No more than two zooms are kept at a time, two layers each.
         let alone = self.previous.is_none() && self.coming.is_none();
-        let there = &self.route[self.current.stop];
-        self.current.fit_to(size, self.opened, there);
+        self.current.fit_to(size, self.opened);
         let ahead = if alone { 2 } else { 1 };
         passed.extend(self.current.keep_layers(ahead, size, made));
         if let Some(previous) = &mut self.previous {
             passed.extend(previous.keep_layers(1, size, made));
         }
         if let Some(coming) = &mut self.coming {
-            coming.fit_to(size, false, &self.route[coming.stop]);
+            coming.fit_to(size, false);
             passed.extend(coming.keep_layers(1, size, made));
         }
         passed
@@ -514,14 +518,35 @@ impl Tour {
         pictures
     }
 
-    #[cfg(test)]
+    /// Adds a stop at the end of the route.
+    pub fn add(&mut self, stop: Stop) {
+        self.route.push(stop);
+    }
+
+    /// The stop on screen, unless it has just been taken out.
+    pub fn stop(&self) -> Option<usize> {
+        (self.shows_picture() && !self.current.removed).then_some(self.current.stop)
+    }
+
+    /// Whether the camera has come to rest at the stop.
     pub fn has_arrived(&self) -> bool {
         self.current.arrived()
     }
 
-    /// Adds a stop at the end of the route.
-    pub fn add(&mut self, stop: Stop) {
-        self.route.push(stop);
+    /// Takes the stop on screen out, and goes on to the one after it.
+    /// `route` is the route without it, and its first stop never goes.
+    pub fn remove_current(&mut self, route: Vec<Stop>) {
+        let at = self.current.stop;
+        let after = |stop: usize| if stop > at { stop - 1 } else { stop };
+        self.next = if self.leaving { after(self.next) } else { at } % route.len();
+        if let Some(coming) = &mut self.coming {
+            coming.stop = after(coming.stop);
+        }
+        self.current.stop = at.saturating_sub(1);
+        self.current.removed = true;
+        self.route = route;
+        self.leaving = true;
+        self.paused = false;
     }
 
     /// Where the camera is now.
