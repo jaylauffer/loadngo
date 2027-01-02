@@ -531,14 +531,14 @@ impl Explorer {
         let Some(tour) = &mut self.tour else {
             return;
         };
-        let (dark, bar_gone) = tour.advance(seconds, watched, self.size);
+        let (gone, bar_gone) = tour.advance(seconds, watched);
         let passed = tour.keep_layers(self.size, &mut self.layers_made);
         self.next_stop = tour.stop_after();
         self.hide_pointer |= bar_gone;
         for layer in passed {
             self.retire(Some(layer));
         }
-        if dark {
+        if gone {
             // The explorer's own tiles are out of sight; the tour can use
             // their storage.
             let fresh = new_layer(self.layers_made, self.view, self.subject());
@@ -1071,19 +1071,23 @@ impl Explorer {
 
     /// Paints the picture, which goes under [`Self::paint`]'s ops.
     pub fn paint_picture(&self, scene: &mut Vec<RenderOp>) {
-        if let Some(tour) = self.tour.as_ref().filter(|tour| !tour.is_entering()) {
-            if tour.shows_picture() {
-                let middle = Point {
-                    x: self.size.0 * 0.5,
-                    y: self.size.1 * 0.5,
-                };
-                let (view, layers) = tour.shown();
+        if self.tour.as_ref().is_none_or(Tour::is_entering) {
+            self.paint_own_picture(scene);
+        }
+        if let Some(tour) = &self.tour {
+            let middle = Point {
+                x: self.size.0 * 0.5,
+                y: self.size.1 * 0.5,
+            };
+            for (view, layers) in tour.pictures() {
                 for (layer, strength) in layers {
                     self.paint_layer(layer, view, middle, strength, scene);
                 }
             }
-            return;
         }
+    }
+
+    fn paint_own_picture(&self, scene: &mut Vec<RenderOp>) {
         let view = self.held.unwrap_or(self.view);
         let middle = self.middle();
         if let Some((from, _, samples)) = self.preview {
@@ -1104,26 +1108,10 @@ impl Explorer {
 
     /// Paints what goes over the picture.
     pub fn paint(&self, cooling: bool, scene: &mut Vec<PaintOp>) {
-        let Some(tour) = &self.tour else {
-            self.paint_inset(scene);
-            self.paint_bar(cooling, scene);
-            return;
-        };
-        if tour.is_entering() {
+        if self.tour.is_none() {
             self.paint_inset(scene);
         }
-        if tour.shade() > 0.0 {
-            scene.push(PaintOp::FillRect {
-                rect: Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: self.size.0,
-                    height: self.size.1,
-                },
-                color: Color::rgba(0, 0, 0, (tour.shade() * 255.0).round() as u8),
-            });
-        }
-        if tour.shows_bar() {
+        if self.tour.as_ref().is_none_or(Tour::shows_bar) {
             self.paint_bar(cooling, scene);
         }
     }

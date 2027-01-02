@@ -440,6 +440,12 @@ fn numbers_read_as_people_write_them() {
     assert_eq!(complex(-0.75, -0.1, 2), "\u{2212}0.75 \u{2212} 0.10i");
 }
 
+/// Where the tour's camera is, and the layers it shows.
+fn on_tour(bench: &Bench) -> (View, Vec<(&Layer, f32)>) {
+    let mut pictures = bench.explorer.tour.as_ref().unwrap().pictures();
+    pictures.pop().expect("a picture on the tour")
+}
+
 #[test]
 fn a_tour_opens_zooms_without_a_jump_and_explores_from_where_it_is() {
     let mut bench = Bench::new();
@@ -450,11 +456,11 @@ fn a_tour_opens_zooms_without_a_jump_and_explores_from_where_it_is() {
     bench.tour_for(4.0, 8);
 
     // The camera only goes deeper, and never by more than its pace allows.
-    let mut depth = bench.explorer.tour.as_ref().unwrap().shown().0.scale;
+    let mut depth = on_tour(&bench).0.scale;
     let start = depth;
     for _ in 0..240 {
         bench.tour_for(1.0 / 60.0, 8);
-        let (view, layers) = bench.explorer.tour.as_ref().unwrap().shown();
+        let (view, layers) = on_tour(&bench);
         assert!(!layers.is_empty() && layers[0].0.covers_view);
         let doublings = (depth / view.scale).log2();
         assert!((0.0..0.4 / 60.0 + 1e-6).contains(&doublings), "{doublings}");
@@ -509,11 +515,11 @@ fn a_slow_machine_slows_the_camera_and_never_shows_a_hole() {
     bench.tour_for(4.0, 4);
     assert!(bench.explorer.tour.as_ref().unwrap().shows_picture());
     bench.tour_for(12.0, 0);
-    let (view, layers) = bench.explorer.tour.as_ref().unwrap().shown();
+    let (view, layers) = on_tour(&bench);
     assert!(layers[0].0.covers_view);
     let stuck = view.scale;
     bench.tour_for(1.0, 0);
-    let (view, _) = bench.explorer.tour.as_ref().unwrap().shown();
+    let (view, _) = on_tour(&bench);
     assert!((stuck / view.scale).log2() < 0.01);
 }
 
@@ -544,9 +550,9 @@ fn a_tour_moves_on_pauses_and_gives_the_old_view_back() {
     );
 
     bench.press(HostKey::Space);
-    let (at, _) = bench.explorer.tour.as_ref().unwrap().shown();
+    let (at, _) = on_tour(&bench);
     bench.tour_for(1.0, 8);
-    assert_eq!(bench.explorer.tour.as_ref().unwrap().shown().0, at);
+    assert_eq!(on_tour(&bench).0, at);
     assert_eq!(bench.explorer.demand(), FrameDemand::idle());
 
     bench.press(HostKey::Escape);
@@ -557,7 +563,7 @@ fn a_tour_moves_on_pauses_and_gives_the_old_view_back() {
 }
 
 #[test]
-fn a_tour_goes_dark_and_on_by_itself_and_hides_the_pointer() {
+fn a_tour_goes_on_by_itself_and_hides_the_pointer() {
     let mut bench = Bench::new();
     bench.explorer.start_tour(false);
     let mut hidden = false;
@@ -630,4 +636,50 @@ fn the_display_stays_on_only_while_a_tour_plays() {
     assert!(bench.explorer.wants_display_on());
     bench.press(HostKey::Escape);
     assert!(!bench.explorer.wants_display_on());
+}
+
+#[test]
+fn places_dissolve_into_each_other_and_never_go_dark() {
+    let mut bench = Bench::new();
+    bench.settle();
+    let light = |bench: &Bench| {
+        let screen = bench.screen();
+        let (pixels, _) = screen.as_chunks::<4>();
+        let sum: u64 = pixels.iter().step_by(7).map(|p| u64::from(p[1])).sum();
+        sum as f64
+    };
+    // Into the tour from the explorer's picture, then from place to place.
+    for stop in 0..3 {
+        let before = light(&bench);
+        let mut seen = Vec::new();
+        if stop == 0 {
+            bench.explorer.start_tour(false);
+        } else {
+            bench.press(HostKey::Right);
+        }
+        for _ in 0..25 {
+            bench.tour_for(0.1, 8);
+            seen.push(light(&bench));
+        }
+        let after = *seen.last().unwrap();
+        let least = seen.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(least > before.min(after) * 0.85, "{before} {seen:?}");
+        assert!(bench.explorer.tour.as_ref().unwrap().shows_picture());
+    }
+}
+
+#[test]
+fn a_place_asked_for_waits_for_its_picture() {
+    let mut bench = Bench::new();
+    bench.explorer.start_tour(false);
+    bench.tour_for(3.0, 8);
+    bench.press(HostKey::Right);
+    // Nothing gets computed: the picture there is stays.
+    bench.tour_for(3.0, 0);
+    let pictures = bench.explorer.tour.as_ref().unwrap().pictures();
+    assert_eq!(pictures.len(), 1);
+    assert!(pictures[0].1[0].0.covers_view && pictures[0].1[0].1 == 1.0);
+    bench.tour_for(1.0, 8);
+    let pictures = bench.explorer.tour.as_ref().unwrap().pictures();
+    assert_eq!(pictures.len(), 2, "one dissolving into the other");
 }

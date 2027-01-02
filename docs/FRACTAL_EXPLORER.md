@@ -77,6 +77,12 @@ while something moves (`FrameDemand::After`); during a stay, a pause, or
 while the window does not have the keyboard, nothing is asked for and the tour
 waits.
 
+**Places dissolve into each other** over 1.8 seconds and the picture never
+goes dark (Jay, 2027-01-02: "is no the purpose to illuminate the world?").
+The one on screen stays until the next has its first two layers, which are
+computed first once it is asked for. At most two zooms of two layers each are
+kept then, so a change needs little more storage than a zoom.
+
 **The display stays on** while the tour plays (`keep_display_on` in
 `loadngo-host-desktop`), and may go dark again when it is paused, left, or
 behind another window. macOS and Windows; on Linux the desktop's own idle

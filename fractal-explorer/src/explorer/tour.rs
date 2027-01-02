@@ -16,10 +16,10 @@ const TOP: f64 = 1.0 / 256.0;
 const PACE: f64 = 0.4;
 /// The camera starts and stops within about this many doublings.
 const EASE: f64 = 0.5;
-/// Seconds to stay at a destination, to fade to or from black, and to show
-/// the bar after the pointer moves.
+/// Seconds to stay at a destination, to dissolve into the next picture, and
+/// to show the bar after the pointer moves.
 const STAY: f64 = 5.0;
-const FADE: f64 = 0.9;
+const DISSOLVE: f64 = 1.8;
 const BAR_STAYS: f64 = 2.5;
 /// The longest step of motion for one frame, so that a late frame is not a
 /// jump.
@@ -186,6 +186,34 @@ impl Journey {
             .is_some_and(|layer| layer.covers_view)
     }
 
+    /// Whether it has the two layers its camera needs to start.
+    fn is_ready(&self) -> bool {
+        self.covered(self.level()) && self.covered(self.level() + 1)
+    }
+
+    /// The layers to show, how strongly, and from where, for a picture that
+    /// is there by `strength`.
+    fn shown(&self, strength: f64) -> (View, Vec<(&Layer, f32)>) {
+        let level = self.level();
+        let mut shown = Vec::new();
+        if let Some(layer) = self.layers.get(&level) {
+            shown.push((layer, strength as f32));
+        }
+        if let Some(layer) = self.layers.get(&(level + 1)) {
+            let t = ((self.depth - f64::from(level) - 0.5) / 0.5).clamp(0.0, 1.0);
+            let next = t * t * (3.0 - 2.0 * t) * strength;
+            if layer.covers_view && next > 0.0 {
+                shown.push((layer, next as f32));
+            }
+        }
+        (self.view(), shown)
+    }
+
+    /// Whether the camera has somewhere to go or has not come to rest.
+    fn is_moving(&self) -> bool {
+        !self.arrived() && (self.speed > 1e-3 || self.limit() - self.depth > 0.01)
+    }
+
     fn arrived(&self) -> bool {
         self.last - self.depth < 0.02
     }
@@ -271,15 +299,18 @@ fn tiles_around(size: (f32, f32)) -> impl Iterator<Item = (i64, i64)> {
 }
 
 pub(super) struct Tour {
+    /// What the current picture is dissolving in over, until it has.
+    previous: Option<Journey>,
     current: Journey,
-    /// The next zoom, whose first layers are computed during the stay.
+    /// The next zoom, while its first layers are computed.
     coming: Option<Journey>,
-    /// Where to go once the picture has gone dark.
+    /// Where to go after the current zoom.
     next: usize,
-    /// How dark the picture is: 1 is black.
-    shade: f64,
-    /// Before the first zoom, while the explorer's own picture goes dark.
+    /// How much of the current picture is there: 1 is all of it.
+    mix: f64,
+    /// At the start the explorer's own picture is what lies beneath.
     entering: bool,
+    /// Whether the current zoom has its first layers, and so has started.
     opened: bool,
     leaving: bool,
     stayed: f64,
@@ -294,10 +325,11 @@ impl Tour {
     pub fn new(stop: usize, size: (f32, f32), took_screen: bool) -> Self {
         let stop = stop % route().len();
         Self {
+            previous: None,
             current: Journey::new(stop, size),
             coming: None,
             next: stop,
-            shade: 0.0,
+            mix: 0.0,
             entering: true,
             opened: false,
             leaving: false,
@@ -331,11 +363,8 @@ impl Tour {
         self.entering
     }
 
-    pub fn shade(&self) -> f64 {
-        self.shade
-    }
-
-    /// Goes dark, then on to the stop `steps` further along the route.
+    /// On to the stop `steps` further along the route, once it has something
+    /// to show.
     pub fn go(&mut self, steps: isize) {
         let from = if self.leaving {
             self.next
@@ -343,20 +372,33 @@ impl Tour {
             self.current.stop
         };
         self.next = (from as isize + steps).rem_euclid(route().len() as isize) as usize;
-        self.leaving = !self.entering;
+        self.leaving = true;
         self.paused = false;
     }
 
-    /// Which stop this is, and how far in.
+    /// Which stop this is, and how far in; or which one is on its way.
     pub fn place(&self) -> String {
+        if self.leaving {
+            return route()[self.next].name.to_string();
+        }
         let times = (self.current.depth - self.current.first).exp2();
         let name = route()[self.current.stop].name;
         format!("{name}   {}", magnification(times))
     }
 
-    /// Moves everything on by `seconds`. Returns whether the picture before
-    /// the tour has just gone dark, and whether the bar has.
-    pub fn advance(&mut self, seconds: f64, watched: bool, size: (f32, f32)) -> (bool, bool) {
+    /// Whether the next picture could start to dissolve in.
+    fn can_change(&self) -> bool {
+        self.leaving
+            && self.mix == 1.0
+            && self
+                .coming
+                .as_ref()
+                .is_some_and(|coming| coming.stop == self.next && coming.is_ready())
+    }
+
+    /// Moves everything on by `seconds`. Returns whether the picture from
+    /// before the tour has just gone, and whether the bar has.
+    pub fn advance(&mut self, seconds: f64, watched: bool) -> (bool, bool) {
         let bar_was = self.bar;
         self.bar = (self.bar - seconds).max(0.0);
         let bar_gone = bar_was > 0.0 && self.bar == 0.0 && !self.paused;
@@ -365,59 +407,70 @@ impl Tour {
             return (false, bar_gone);
         }
         let step = seconds.min(LONGEST_STEP);
-        let mut dark = false;
-        if self.entering {
-            self.shade = (self.shade + step / FADE).min(1.0);
-            if self.shade == 1.0 {
-                self.entering = false;
-                dark = true;
-                if self.next != self.current.stop {
-                    self.leaving = true;
-                }
-            }
-        } else if self.leaving {
-            self.shade = (self.shade + step / FADE).min(1.0);
-        } else if self.opened {
-            self.shade = (self.shade - step / FADE).max(0.0);
-        } else {
-            let level = self.current.level();
-            self.opened = self.current.covered(level) && self.current.covered(level + 1);
-        }
-        if self.shows_picture() {
-            if self.current.arrived() {
-                self.stayed += seconds;
-                if self.coming.is_none() && !self.leaving {
-                    self.next = (self.current.stop + 1) % route().len();
-                    self.coming = Some(Journey::new(self.next, size));
-                }
-                self.leaving |= self.stayed >= STAY;
-            } else {
-                self.current.advance(step);
+        if self.can_change() {
+            if let Some(coming) = self.coming.take() {
+                self.previous = Some(std::mem::replace(&mut self.current, coming));
+                self.mix = 0.0;
+                self.leaving = false;
+                self.stayed = 0.0;
             }
         }
-        (dark, bar_gone)
+        self.opened |= self.current.is_ready();
+        if !self.opened {
+            return (false, bar_gone);
+        }
+        self.mix = (self.mix + step / DISSOLVE).min(1.0);
+        let gone = self.entering && self.mix == 1.0;
+        self.entering &= !gone;
+        if let Some(previous) = &mut self.previous {
+            previous.advance(step);
+        }
+        self.current.advance(step);
+        if self.current.arrived() && self.mix == 1.0 {
+            self.stayed += seconds;
+            if !self.leaving {
+                self.next = (self.current.stop + 1) % route().len();
+                self.leaving = self.stayed >= STAY;
+            }
+        }
+        (gone, bar_gone)
     }
 
-    /// Starts the next zoom once the last has gone dark, and keeps each
-    /// zoom's layers. Returns the layers no longer needed.
+    /// Keeps each zoom's layers, and starts on the next zoom's when it is
+    /// time to. Returns the layers no longer needed.
     pub fn keep_layers(&mut self, size: (f32, f32), made: &mut u64) -> Vec<Layer> {
         let mut passed = Vec::new();
-        if self.leaving && self.shade == 1.0 {
-            let coming = self.coming.take();
-            let (ready, other) = match coming {
-                Some(journey) if journey.stop == self.next => (Some(journey), None),
-                other => (None, other),
-            };
-            let next = ready.unwrap_or_else(|| Journey::new(self.next, size));
-            let old = std::mem::replace(&mut self.current, next);
-            passed.extend(old.layers.into_values());
-            passed.extend(other.into_iter().flat_map(|old| old.layers.into_values()));
+        let mut drop_journey = |journey: Option<Journey>| {
+            passed.extend(journey.into_iter().flat_map(|old| old.layers.into_values()));
+        };
+        if !self.opened && self.leaving {
+            // Nothing of the first place has been seen: go to the other.
+            let next = Journey::new(self.next, size);
+            drop_journey(Some(std::mem::replace(&mut self.current, next)));
             self.leaving = false;
-            self.opened = false;
-            self.stayed = 0.0;
         }
+        if self.mix == 1.0 {
+            drop_journey(self.previous.take());
+            let wanted = self.leaving || self.current.arrived();
+            if self
+                .coming
+                .as_ref()
+                .is_some_and(|coming| coming.stop != self.next)
+            {
+                drop_journey(self.coming.take());
+            }
+            if wanted && self.coming.is_none() {
+                self.coming = Some(Journey::new(self.next, size));
+            }
+        }
+        // No more than two zooms are kept at a time, two layers each.
+        let alone = self.previous.is_none() && self.coming.is_none();
         self.current.fit_to(size, self.opened);
-        passed.extend(self.current.keep_layers(2, size, made));
+        let ahead = if alone { 2 } else { 1 };
+        passed.extend(self.current.keep_layers(ahead, size, made));
+        if let Some(previous) = &mut self.previous {
+            passed.extend(previous.keep_layers(1, size, made));
+        }
         if let Some(coming) = &mut self.coming {
             coming.fit_to(size, false);
             passed.extend(coming.keep_layers(1, size, made));
@@ -426,35 +479,37 @@ impl Tour {
     }
 
     pub fn next_tile(&self, size: (f32, f32), running: &[Piece]) -> Option<(Piece, Block)> {
-        [Some(&self.current), self.coming.as_ref()]
+        // What is asked for comes first; what is on its way out, last.
+        let (first, second) = if self.leaving {
+            (self.coming.as_ref(), Some(&self.current))
+        } else {
+            (Some(&self.current), self.coming.as_ref())
+        };
+        [first, second, self.previous.as_ref()]
             .into_iter()
             .flatten()
             .find_map(|journey| journey.next_tile(size, running))
     }
 
     pub fn layer_mut(&mut self, id: u64) -> Option<&mut Layer> {
-        let coming = self.coming.iter_mut();
+        let others = self.previous.iter_mut().chain(&mut self.coming);
         std::iter::once(&mut self.current)
-            .chain(coming)
+            .chain(others)
             .flat_map(|journey| journey.layers.values_mut())
             .find(|layer| layer.id == id)
     }
 
-    /// The layers to show, how strongly, and from where.
-    pub fn shown(&self) -> (View, Vec<(&Layer, f32)>) {
-        let level = self.current.level();
-        let mut shown = Vec::new();
-        if let Some(layer) = self.current.layers.get(&level) {
-            shown.push((layer, 1.0));
+    /// The pictures to show, one over the other.
+    pub fn pictures(&self) -> Vec<(View, Vec<(&Layer, f32)>)> {
+        let mut pictures = Vec::new();
+        if let Some(previous) = &self.previous {
+            pictures.push(previous.shown(1.0));
         }
-        if let Some(layer) = self.current.layers.get(&(level + 1)) {
-            let t = ((self.current.depth - f64::from(level) - 0.5) / 0.5).clamp(0.0, 1.0);
-            let strength = t * t * (3.0 - 2.0 * t);
-            if layer.covers_view && strength > 0.0 {
-                shown.push((layer, strength as f32));
-            }
+        if self.opened {
+            let t = self.mix;
+            pictures.push(self.current.shown(t * t * (3.0 - 2.0 * t)));
         }
-        (self.current.view(), shown)
+        pictures
     }
 
     pub fn detail(&self) -> i32 {
@@ -467,8 +522,8 @@ impl Tour {
         let (view, level) = (self.current.view(), self.current.level());
         let shown = self.current.layers.remove(&level);
         let others = self.current.layers.into_values();
-        let coming = self.coming.into_iter();
-        let others = others.chain(coming.flat_map(|journey| journey.layers.into_values()));
+        let more = self.previous.into_iter().chain(self.coming);
+        let others = others.chain(more.flat_map(|journey| journey.layers.into_values()));
         (view, self.current.subject, shown, others.collect())
     }
 
@@ -482,14 +537,14 @@ impl Tour {
         if !self.is_playing() {
             return FrameDemand::idle();
         }
-        let staying = self.opened && self.shade == 0.0 && self.current.arrived();
-        let fading = self.entering || self.leaving || (self.opened && self.shade > 0.0);
-        if fading || (self.opened && !staying && self.current.speed > 1e-3) {
+        let starting = self.can_change() || (!self.opened && self.current.is_ready());
+        let dissolving = self.opened && self.mix < 1.0;
+        if starting || dissolving || (self.opened && self.current.is_moving()) {
             return FrameDemand::after(Duration::from_millis(16));
         }
         // Waiting for tiles, each of which brings a frame, or for a time.
         let mut until = f64::INFINITY;
-        if staying {
+        if self.opened && self.current.arrived() && !self.leaving {
             until = STAY - self.stayed;
         }
         if self.bar > 0.0 {
