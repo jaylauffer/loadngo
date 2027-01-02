@@ -722,6 +722,24 @@ pub fn hide_pointer_until_moved() {
     lock_state().pointer_hide_asked = true;
 }
 
+/// Keeps the display from going dark or to a screen saver while nobody
+/// touches anything, for something that is watched rather than used. Turn it
+/// off again as soon as it stops; the end of the calling thread does so too.
+pub fn keep_display_on(on: bool) {
+    use windows::Win32::System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
+    };
+    let state = if on {
+        ES_CONTINUOUS | ES_DISPLAY_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    // SAFETY: takes flags only; it concerns the calling thread's own request.
+    unsafe {
+        SetThreadExecutionState(state);
+    }
+}
+
 pub fn set_resize_cursor_active(cursor: Option<bool>) {
     let mut state = lock_state();
     state.resize_cursor = cursor;

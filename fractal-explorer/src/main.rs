@@ -454,6 +454,7 @@ mod window {
         let mut picture = Vec::new();
         let mut scene = Vec::new();
         let mut screen = Screen::default();
+        let mut display_on = false;
         let mut before = Instant::now();
 
         loop {
@@ -485,6 +486,10 @@ mod window {
                 Step::None => {}
                 Step::Ask(on) => loadngo_host_desktop::set_fullscreen(on),
                 Step::Accept(on) => explorer.full_screen_changed(on),
+            }
+            if explorer.wants_display_on() != display_on {
+                display_on = !display_on;
+                loadngo_host_desktop::keep_display_on(display_on);
             }
             if explorer.take_hide_pointer() {
                 loadngo_host_desktop::hide_pointer_until_moved();

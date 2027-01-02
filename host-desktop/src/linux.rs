@@ -798,6 +798,10 @@ pub fn hide_pointer_until_moved() {
     lock_state().pointer_hide_asked = true;
 }
 
+/// Not built yet on Linux: the desktop's own idle settings hold. Wayland
+/// has the idle-inhibit protocol for it, X11 the screen saver extension.
+pub fn keep_display_on(_on: bool) {}
+
 pub fn set_resize_cursor_active(cursor: Option<bool>) {
     let mut state = lock_state();
     state.resize_cursor = cursor;

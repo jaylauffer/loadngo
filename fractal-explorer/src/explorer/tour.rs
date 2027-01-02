@@ -472,8 +472,14 @@ impl Tour {
         (view, self.current.subject, shown, others.collect())
     }
 
+    /// Whether it is playing to someone, rather than paused or behind
+    /// another window.
+    pub fn is_playing(&self) -> bool {
+        self.watched && !self.paused
+    }
+
     pub fn demand(&self) -> FrameDemand {
-        if self.paused || !self.watched {
+        if !self.is_playing() {
             return FrameDemand::idle();
         }
         let staying = self.opened && self.shade == 0.0 && self.current.arrived();

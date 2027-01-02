@@ -554,6 +554,11 @@ impl Explorer {
         self.tour.is_some()
     }
 
+    /// Whether the display should stay on though nobody touches anything.
+    pub fn wants_display_on(&self) -> bool {
+        self.tour.as_ref().is_some_and(Tour::is_playing)
+    }
+
     /// When the next frame is needed if nothing else brings one.
     pub fn demand(&self) -> FrameDemand {
         self.tour.as_ref().map_or(FrameDemand::idle(), Tour::demand)

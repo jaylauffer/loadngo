@@ -496,6 +496,8 @@ thread_local! {
     static TEXTURE_COUNTER: RefCell<u64> = const { RefCell::new(0) };
     static CURSOR_PREFERS_TEXT: RefCell<bool> = const { RefCell::new(false) };
     static CURSOR_RESIZE: RefCell<Option<bool>> = const { RefCell::new(None) };
+    /// AppKit's token for [`keep_display_on`], held while it is on.
+    static DISPLAY_ACTIVITY: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
 }
 
 const NS_WINDOW_STYLE_MASK_TITLED: u64 = 1 << 0;
@@ -503,6 +505,7 @@ const NS_WINDOW_STYLE_MASK_CLOSABLE: u64 = 1 << 1;
 const NS_WINDOW_STYLE_MASK_MINIATURIZABLE: u64 = 1 << 2;
 const NS_WINDOW_STYLE_MASK_RESIZABLE: u64 = 1 << 3;
 const NS_WINDOW_STYLE_MASK_FULL_SCREEN: u64 = 1 << 14;
+const NS_ACTIVITY_IDLE_DISPLAY_SLEEP_DISABLED: u64 = 1 << 40;
 const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_PRIMARY: usize = 1 << 7;
 const NS_BACKING_STORE_BUFFERED: u64 = 2;
 const NSEVENT_MASK_ANY: usize = usize::MAX;
@@ -961,6 +964,34 @@ pub fn hide_pointer_until_moved() {
     unsafe {
         let _: () = msg_send![class!(NSCursor), setHiddenUntilMouseMoves: true];
     }
+}
+
+/// Keeps the display from going dark or to a screen saver while nobody
+/// touches anything, for something that is watched rather than used. Turn it
+/// off again as soon as it stops; the end of the process does so too.
+pub fn keep_display_on(on: bool) {
+    DISPLAY_ACTIVITY.with(|held| {
+        let mut held = held.borrow_mut();
+        if held.is_some() == on {
+            return;
+        }
+        // SAFETY: plain Foundation messages on the main thread; the token is
+        // retained until it is handed back.
+        unsafe {
+            let process: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
+            if let Some(activity) = held.take() {
+                let _: () = msg_send![process, endActivity: &*activity];
+            } else {
+                let reason = ns_string("Something is playing");
+                let activity: *mut AnyObject = msg_send![
+                    process,
+                    beginActivityWithOptions: NS_ACTIVITY_IDLE_DISPLAY_SLEEP_DISABLED,
+                    reason: &*reason
+                ];
+                *held = Retained::retain(activity);
+            }
+        }
+    });
 }
 
 pub fn set_resize_cursor_active(cursor: Option<bool>) {

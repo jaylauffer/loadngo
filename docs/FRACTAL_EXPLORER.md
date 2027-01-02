@@ -77,6 +77,11 @@ while something moves (`FrameDemand::After`); during a stay, a pause, or
 while the window does not have the keyboard, nothing is asked for and the tour
 waits.
 
+**The display stays on** while the tour plays (`keep_display_on` in
+`loadngo-host-desktop`), and may go dark again when it is paused, left, or
+behind another window. macOS and Windows; on Linux the desktop's own idle
+setting still holds.
+
 **Full screen** is the host's: `set_fullscreen`, `is_fullscreen` and
 `hide_pointer_until_moved` in `loadngo-host-desktop`, for any app. On macOS it
 is the system's own full screen; on Linux and Windows a borderless window over

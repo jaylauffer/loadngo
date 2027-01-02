@@ -608,3 +608,26 @@ fn every_stop_of_the_tour_ends_on_something_to_see() {
         assert!(colours.len() > 100, "{} has nothing in it", stop.name);
     }
 }
+
+#[test]
+fn the_display_stays_on_only_while_a_tour_plays() {
+    let mut bench = Bench::new();
+    bench.settle();
+    assert!(!bench.explorer.wants_display_on());
+    bench.explorer.start_tour(false);
+    // Through the zoom, the stay at its end and the change of place.
+    for _ in 0..30 {
+        bench.tour_for(1.0, 8);
+        assert!(bench.explorer.wants_display_on());
+    }
+    bench.press(HostKey::Space);
+    assert!(!bench.explorer.wants_display_on(), "paused");
+    bench.press(HostKey::Space);
+    assert!(bench.explorer.wants_display_on());
+    bench.explorer.advance(0.1, false);
+    assert!(!bench.explorer.wants_display_on(), "behind another window");
+    bench.frame();
+    assert!(bench.explorer.wants_display_on());
+    bench.press(HostKey::Escape);
+    assert!(!bench.explorer.wants_display_on());
+}

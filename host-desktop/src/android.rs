@@ -1488,6 +1488,8 @@ pub fn is_fullscreen() -> bool {
 }
 /// There is no pointer to hide.
 pub fn hide_pointer_until_moved() {}
+/// Not built yet on this host: the system's own idle settings hold.
+pub fn keep_display_on(_on: bool) {}
 
 pub fn read_clipboard_text() -> Result<Option<String>, String> {
     Ok(None)
